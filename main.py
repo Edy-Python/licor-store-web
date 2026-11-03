@@ -89,9 +89,12 @@ def main(page: ft.Page):
     )
     
     def solicitar_password(accion):
-        accion_guardada["fn"] = accion
-        input_pass_seguridad.value = ""
-        page.open(dialogo_seguridad)
+        # TODO: TEMPORAL - Seguridad desactivada a petición del cliente
+        # accion_guardada["fn"] = accion
+        # input_pass_seguridad.value = ""
+        # page.open(dialogo_seguridad)
+        if accion:
+            accion()
 
     # -------------------------------------------------------------
     # 2. INSTANCIAS DE LAS VISTAS MODULARES
