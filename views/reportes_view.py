@@ -1,11 +1,11 @@
 import flet as ft
 import datetime
-import threading
 import pandas as pd
 import os
 from database import obtener_cursor
 from pdf_generator import exportar_ticket_pdf
-from time_service import fecha_local
+from time_service import ahora_local, fecha_local
+from .pos_view import DataManager
 
 class ReportesView(ft.Container):
     def __init__(self, page: ft.Page, fn_ver_nota_venta=None, fn_solicitar_password=None, fn_cargar_inventario=None):
@@ -27,9 +27,6 @@ class ReportesView(ft.Container):
             offset=ft.Offset(0, 8)
         )
         self.border = ft.border.all(1, "#E2E8F0")
-
-        # Variables de estado nativas OOP
-        self.timer_reporte = None
 
         self.construir_interfaz()
 
@@ -188,54 +185,46 @@ class ReportesView(ft.Container):
         self.cargar_ventas_diarias()
         self.cargar_auditoria_y_utilidad()
 
-    # --- BÚSQUEDA DINÁMICA DE REPORTES ---
+    # --- BÚSQUEDA DINÁMICA DE REPORTES EN MEMORIA (0 CONSULTAS SQL) ---
     def seleccionar_auto_reporte(self, nombre):
         self.input_buscar_reporte.value = nombre
         self.lista_resultados_reporte.visible = False
         self.cargar_ventas_diarias()
-        self.page.update()
 
-    def ejecutar_buscar_reporte(self, busqueda):
+    def ejecutar_buscar_reporte(self, busqueda: str):
         try:
-            with obtener_cursor() as cursor:
-                cursor.execute("SELECT DISTINCT nombre FROM productos WHERE nombre LIKE %s LIMIT 20", (f"%{busqueda}%",))
-                resultados = cursor.fetchall()
-            if self.input_buscar_reporte.value.strip() != busqueda:
-                return
-
+            coincidencias = DataManager.buscar_productos(busqueda=busqueda, limite=20)
             self.lista_resultados_reporte.controls.clear()
-            if resultados:
-                self.lista_resultados_reporte.visible = True
-                for fila in resultados:
-                    n = str(fila[0]).strip()
-                    self.lista_resultados_reporte.controls.append(ft.ListTile(title=ft.Text(n, size=13), on_click=lambda e, nom=n: self.seleccionar_auto_reporte(nom)))
-            else:
-                self.lista_resultados_reporte.visible = False
+            vistos = set()
+            for prod in coincidencias:
+                n = str(prod.get("nombre", "")).strip()
+                if n and n.lower() not in vistos:
+                    vistos.add(n.lower())
+                    self.lista_resultados_reporte.controls.append(
+                        ft.ListTile(
+                            title=ft.Text(n, size=13),
+                            on_click=lambda e, nom=n: self.seleccionar_auto_reporte(nom)
+                        )
+                    )
+            self.lista_resultados_reporte.visible = len(self.lista_resultados_reporte.controls) > 0
             self.page.update()
         except Exception:
             pass
 
     def buscar_dinamico_reporte(self, e):
-        busqueda = self.input_buscar_reporte.value.strip()
+        busqueda = (self.input_buscar_reporte.value or "").strip()
         if len(busqueda) < 2:
-            if self.timer_reporte:
-                self.timer_reporte.cancel()
             self.lista_resultados_reporte.controls.clear()
             self.lista_resultados_reporte.visible = False
             self.cargar_ventas_diarias()
             return
-
-        if self.timer_reporte:
-            self.timer_reporte.cancel()
-        self.timer_reporte = threading.Timer(0.3, lambda: self.ejecutar_buscar_reporte(busqueda))
-        self.timer_reporte.start()
+        self.ejecutar_buscar_reporte(busqueda)
 
     def limpiar_busqueda_reporte(self, e):
         self.input_buscar_reporte.value = ""
         self.lista_resultados_reporte.controls.clear()
         self.lista_resultados_reporte.visible = False
         self.cargar_ventas_diarias()
-        self.page.update()
 
     def _construir_condicion_fecha(self, columna="fecha_emision"):
         rango = self.filtro_rango_rep.value
@@ -276,7 +265,12 @@ class ReportesView(ft.Container):
         try:
             busqueda_prod = self.input_buscar_reporte.value.strip()
 
-            query = "SELECT DISTINCT v.id_venta, v.codigo_ticket, v.fecha_emision, v.hora_emision, v.cliente_nombre, v.total_pen, v.utilidad_pen, v.total_usd, v.utilidad_usd, v.estado, v.condicion_pago FROM ventas v"
+            query = (
+                "SELECT DISTINCT v.id_venta, v.codigo_ticket, v.fecha_emision, v.hora_emision, "
+                "v.cliente_nombre, v.total_pen, v.utilidad_pen, v.total_usd, v.utilidad_usd, v.estado, v.condicion_pago, "
+                "COALESCE(v.garantia_adelanto, 0), COALESCE(v.garantia_moneda, 'PEN'), COALESCE(v.garantia_estado, 'NINGUNA') "
+                "FROM ventas v"
+            )
 
             if busqueda_prod:
                 query += " JOIN detalles_venta d ON v.id_venta = d.id_venta JOIN productos p ON d.id_producto = p.id_producto"
@@ -291,16 +285,67 @@ class ReportesView(ft.Container):
 
             query += " ORDER BY v.id_venta DESC"
 
+            mapa_tc_por_venta: dict[int, list[str]] = {}
             with obtener_cursor() as cursor:
                 cursor.execute(query, tuple(params))
                 filas = cursor.fetchall()
 
+                if filas:
+                    ids_ventas = [int(f[0]) for f in filas]
+                    placeholders = ",".join(["%s"] * len(ids_ventas))
+                    try:
+                        cursor.execute(
+                            f"""SELECT d.id_venta, p.nombre, d.tipo_cambio_aplicado
+                                FROM detalles_venta d
+                                JOIN productos p ON d.id_producto = p.id_producto
+                                WHERE d.id_venta IN ({placeholders})
+                                  AND d.tipo_cambio_aplicado IS NOT NULL
+                                  AND d.tipo_cambio_aplicado > 0""",
+                            tuple(ids_ventas)
+                        )
+                        for id_v_det, nom_p_det, tc_det in cursor.fetchall():
+                            id_v_int = int(id_v_det)
+                            tc_val = float(tc_det or 0.0)
+                            if tc_val > 0:
+                                mapa_tc_por_venta.setdefault(id_v_int, []).append(f"{nom_p_det}: TC {tc_val:.3f}")
+                    except Exception:
+                        pass
+
             for fila in filas:
-                id_v, cod, fecha, hora, cliente, t_pen, u_pen, t_usd, u_usd, estado, cond_pago = fila
+                id_v, cod, fecha, hora, cliente, t_pen, u_pen, t_usd, u_usd, estado, cond_pago, gar_monto, gar_mon, gar_est = fila
                 es_anulada = (estado == "Anulada")
                 color_texto = ft.colors.RED if es_anulada else ft.colors.BLACK
                 texto_cliente = f"{cliente} (ANULADO)" if es_anulada else f"{cliente if cliente else 'VARIOS'} - {cond_pago}"
                 fecha_hora_str = f"{fecha}  {hora}"
+
+                controles_cliente = [
+                    ft.Text(texto_cliente, color=color_texto, weight=ft.FontWeight.BOLD if es_anulada else ft.FontWeight.NORMAL)
+                ]
+
+                lista_tc_items = mapa_tc_por_venta.get(int(id_v), [])
+                if lista_tc_items:
+                    controles_cliente.append(
+                        ft.Text(
+                            ", ".join(lista_tc_items),
+                            size=10,
+                            color="#1D4ED8",
+                            weight=ft.FontWeight.W_600
+                        )
+                    )
+
+                gar_val = float(gar_monto or 0.0)
+                gar_est_str = str(gar_est or "NINGUNA").upper()
+                if gar_val > 0 and gar_est_str in ("EN_CUSTODIA", "DEVUELTA"):
+                    simb_g = "$" if str(gar_mon or "PEN").upper() == "USD" else "S/"
+                    lbl_est_gar = "En custodia" if gar_est_str == "EN_CUSTODIA" else "Devuelta"
+                    controles_cliente.append(
+                        ft.Text(
+                            f"Garantía: {simb_g} {gar_val:.2f} ({lbl_est_gar})",
+                            size=10,
+                            color="#1E40AF" if gar_est_str == "EN_CUSTODIA" else "#475569",
+                            weight=ft.FontWeight.BOLD
+                        )
+                    )
 
                 btn_ver = ft.IconButton(ft.icons.VISIBILITY, icon_color=ft.colors.BLUE, tooltip="Ver Ticket", data=(id_v, cod), on_click=clic_ver)
                 btn_pdf = ft.IconButton(ft.icons.PICTURE_AS_PDF, icon_color=ft.colors.RED, tooltip="Exportar / Imprimir PDF", data=(id_v, cod), on_click=clic_pdf)
@@ -311,7 +356,7 @@ class ReportesView(ft.Container):
                 self.tabla_ventas_diarias.rows.append(ft.DataRow(cells=[
                     ft.DataCell(ft.Text(cod, color=color_texto)),
                     ft.DataCell(ft.Text(fecha_hora_str, color=color_texto)),
-                    ft.DataCell(ft.Text(texto_cliente, color=color_texto, weight=ft.FontWeight.BOLD if es_anulada else ft.FontWeight.NORMAL)),
+                    ft.DataCell(ft.Column(controles_cliente, spacing=2, tight=True) if len(controles_cliente) > 1 else controles_cliente[0]),
                     ft.DataCell(ft.Text(f"{t_pen:.2f}", color=color_texto)),
                     ft.DataCell(ft.Text(f"{u_pen:.2f}", color=ft.colors.GREEN_700, weight=ft.FontWeight.BOLD)),
                     ft.DataCell(ft.Text(f"{t_usd:.2f}", color=color_texto)),
@@ -326,13 +371,50 @@ class ReportesView(ft.Container):
             print(f"Error cargando ventas: {e}")
             self.page.open(ft.SnackBar(ft.Text("No se pudieron cargar las ventas.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
 
+    def _resolver_factor_empaque(self, id_p: int, emp_str: str) -> int:
+        """
+        Determina la cantidad real de unidades contenidas en el tipo_empaque vendido,
+        soportando empaques dinámicos '(xN)', registros de producto_empaques en DataManager y escalas clásicas.
+        """
+        emp_limpio = str(emp_str or "Unidad").strip()
+        if emp_limpio.startswith("Mix "):
+            return 1
+
+        if "(x" in emp_limpio and emp_limpio.endswith(")"):
+            try:
+                factor_extraido = int(emp_limpio.split("(x")[-1].rstrip(")"))
+                if factor_extraido > 0:
+                    return factor_extraido
+            except ValueError:
+                pass
+
+        prod_mem = DataManager.productos_por_id.get(int(id_p))
+        if prod_mem:
+            for pe in prod_mem.get("empaques", []):
+                if str(pe.get("nombre_empaque", "")).strip().upper() == emp_limpio.upper():
+                    return max(1, int(pe.get("unidades_contenidas", 1)))
+            if emp_limpio.upper() == "EMPAQUE":
+                unids_c = int(prod_mem.get("unidades_por_caja", 1) or 1)
+                if unids_c > 1:
+                    return unids_c
+
+        multiplicadores_clasicos = {
+            "UNIDAD": 1,
+            "PACK-4": 4,
+            "SIX-PACK": 6,
+            "CAJA": 12,
+            "PACK-15": 15,
+            "PLANCHA": 24
+        }
+        return multiplicadores_clasicos.get(emp_limpio.upper(), 1)
+
     def anular_venta(self, id_v, cod_ticket):
         def confirmar_anulacion(e):
             e.control.disabled = True
             self.page.update()
             try:
                 with obtener_cursor(commit=True) as cursor:
-                    cursor.execute("SELECT estado FROM ventas WHERE id_venta = %s", (id_v,))
+                    cursor.execute("SELECT estado FROM ventas WHERE id_venta = %s FOR UPDATE", (id_v,))
                     fila_v = cursor.fetchone()
                     if not fila_v or fila_v[0] == "Anulada":
                         self.page.close(dialogo_anular)
@@ -343,14 +425,25 @@ class ReportesView(ft.Container):
 
                     cursor.execute("SELECT id_producto, cantidad, tipo_empaque FROM detalles_venta WHERE id_venta = %s", (id_v,))
                     detalles = cursor.fetchall()
-                    multiplicadores = {"Unidad": 1, "Pack-4": 4, "Six-pack": 6, "Caja": 12, "Pack-15": 15, "Plancha": 24, "Mix Six": 1, "Mix Caj": 1, "Mix Pla": 1}
 
                     for det in detalles:
-                        id_p, cant, emp = det
-                        devolucion = cant * multiplicadores.get(emp, 1)
-                        cursor.execute("UPDATE productos SET stock = stock + %s WHERE id_producto = %s", (devolucion, id_p))
+                        id_p, cant, emp = int(det[0]), int(det[1] or 0), str(det[2] or "Unidad")
+                        factor = self._resolver_factor_empaque(id_p, emp)
+                        devolucion = cant * factor
+                        cursor.execute(
+                            "UPDATE productos SET stock = stock + %s WHERE id_producto = %s",
+                            (devolucion, id_p)
+                        )
+
+                # Sincronizar inmediatamente DataManager y las vistas por almacén / sucursal
+                DataManager.recargar_productos()
+                DataManager.recargar_alertas_vencimiento()
+                fn = getattr(self.page, "fn_actualizar_alertas_pos", None)
+                if callable(fn):
+                    fn(False)
                 self.page.close(dialogo_anular)
                 self.cargar_ventas_diarias()
+                self.cargar_auditoria_y_utilidad()
                 if self.fn_cargar_inventario:
                     self.fn_cargar_inventario()
                 self.page.open(ft.SnackBar(ft.Text(f"Ticket {cod_ticket} anulado y stock devuelto.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.ORANGE))
@@ -431,7 +524,7 @@ class ReportesView(ft.Container):
             df = pd.DataFrame(filas, columns=columnas_sql)
 
             os.makedirs("assets", exist_ok=True)
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            timestamp = ahora_local().strftime("%Y%m%d_%H%M%S")
             nombre_archivo = f"Reporte_Ventas_{timestamp}.xlsx"
             ruta_archivo = os.path.join("assets", nombre_archivo)
             df.to_excel(ruta_archivo, index=False)
@@ -445,17 +538,34 @@ class ReportesView(ft.Container):
     def actualizar_grafico_barras(self):
         try:
             query = """
-                SELECT p.nombre, SUM(CASE d.tipo_empaque WHEN 'Unidad' THEN d.cantidad * 1 WHEN 'Six-pack' THEN d.cantidad * 6 WHEN 'Caja' THEN d.cantidad * 12 WHEN 'Plancha' THEN d.cantidad * 24 ELSE d.cantidad END) as unidades_vendidas
-                FROM detalles_venta d JOIN ventas v ON d.id_venta = v.id_venta JOIN productos p ON d.id_producto = p.id_producto
+                SELECT d.id_producto, p.nombre, d.tipo_empaque, d.cantidad
+                FROM detalles_venta d
+                JOIN ventas v ON d.id_venta = v.id_venta
+                JOIN productos p ON d.id_producto = p.id_producto
                 WHERE v.estado != 'Anulada'
             """
             cond_fecha, params = self._construir_condicion_fecha("v.fecha_emision")
             query += cond_fecha
-            query += " GROUP BY p.id_producto, p.nombre ORDER BY unidades_vendidas DESC LIMIT 5"
 
             with obtener_cursor() as cursor:
                 cursor.execute(query, tuple(params))
-                resultados = cursor.fetchall()
+                filas_det = cursor.fetchall()
+
+            acumulado_prod: dict[int, dict] = {}
+            for id_p, nom_p, emp_p, cant_p in filas_det:
+                id_p_int = int(id_p)
+                factor = self._resolver_factor_empaque(id_p_int, str(emp_p or "Unidad"))
+                unids_reales = float(int(cant_p or 0) * factor)
+                if id_p_int not in acumulado_prod:
+                    acumulado_prod[id_p_int] = {"nombre": str(nom_p), "unidades": 0.0}
+                acumulado_prod[id_p_int]["unidades"] += unids_reales
+
+            resultados = sorted(
+                [(info["nombre"], info["unidades"]) for info in acumulado_prod.values()],
+                key=lambda x: x[1],
+                reverse=True
+            )[:5]
+
             self.grafico_rotacion.bar_groups.clear()
             self.grafico_rotacion.bottom_axis.labels.clear()
 
@@ -469,7 +579,7 @@ class ReportesView(ft.Container):
                     unidades = float(fila[1]) if fila[1] else 0.0
                     if unidades > max_y:
                         max_y = unidades
-                    self.grafico_rotacion.bar_groups.append(ft.BarChartGroup(x=i, bar_rods=[ft.BarChartRod(from_y=0, to_y=unidades, width=35, color=colores[i % len(colores)], tooltip=f"{unidades} unid.")]))
+                    self.grafico_rotacion.bar_groups.append(ft.BarChartGroup(x=i, bar_rods=[ft.BarChartRod(from_y=0, to_y=unidades, width=35, color=colores[i % len(colores)], tooltip=f"{unidades:.0f} unid.")]))
                     self.grafico_rotacion.bottom_axis.labels.append(ft.ChartAxisLabel(value=i, label=ft.Text(nombre_corto, size=11, weight=ft.FontWeight.BOLD)))
             else:
                 self.grafico_rotacion.bar_groups.append(ft.BarChartGroup(x=0, bar_rods=[ft.BarChartRod(from_y=0, to_y=0, width=35, color=ft.colors.GREY)]))
@@ -483,7 +593,7 @@ class ReportesView(ft.Container):
 
     def cargar_auditoria_y_utilidad(self):
         self.tabla_auditoria.rows.clear()
-        fecha_hoy = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-5))).date()
+        fecha_hoy = fecha_local()
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("SELECT fecha_emision, hora_emision, codigo_ticket, observaciones FROM ventas WHERE fecha_emision = %s AND observaciones != ''", (fecha_hoy,))

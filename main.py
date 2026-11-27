@@ -9,27 +9,15 @@ try:
 except ImportError:
     pass
 
-from database import inicializar_tablas, obtener_cursor
-from views import PosView, InventarioView, ReportesView, CajasView, ConfigView, IngresosView
+from database import inicializar_tablas, obtener_cursor, MODO_LOCAL
+from views import DataManager, PosView, InventarioView, ReportesView, CajasView, ConfigView, ComprasView
 
 
 def main(page: ft.Page):
-    # Obtener nombre comercial desde la base de datos (con fallback)
-    nombre_tienda = "LIKIO STORE"
-    try:
-        with obtener_cursor() as cursor:
-            cursor.execute("SELECT nombre_negocio FROM configuracion LIMIT 1")
-            row = cursor.fetchone()
-            if row and row[0] and row[0].strip():
-                nombre_tienda = row[0].strip().upper()
-    except Exception:
-        pass
-
     # Configuración base de la página
     page.rol_usuario = None  
     page.nombre_usuario = None
     page.id_usuario = None
-    page.title = f"{nombre_tienda} - Sistema de Gestión"
     page.fonts = {
         "Inter": "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
     }
@@ -41,7 +29,7 @@ def main(page: ft.Page):
     # -------------------------------------------------------------
     # 1. DIÁLOGO DE SEGURIDAD (Autorización de Administrador)
     # -------------------------------------------------------------
-    accion_guardada = {"fn": None} 
+    accion_guardada = {"fn": None}  
     
     input_pass_seguridad = ft.TextField(
         label="Contraseña de Administrador", 
@@ -100,27 +88,44 @@ def main(page: ft.Page):
     # 2. INSTANCIAS DE LAS VISTAS MODULARES
     # -------------------------------------------------------------
     vista_pos = PosView(page)
+    nombre_tienda = (DataManager.nombre_negocio or "LIKIO STORE").strip().upper()
+    sufijo_modo = " [PRUEBAS LOCAL]" if MODO_LOCAL else ""
+    page.title = f"{nombre_tienda} - Sistema de Gestión{sufijo_modo}"
+
+    lbl_nombre_tienda_menu = ft.Text(nombre_tienda, color="#F8FAFC", weight=ft.FontWeight.BOLD, size=20)
+    lbl_nombre_tienda_login = ft.Text(nombre_tienda, size=26, weight=ft.FontWeight.W_800, color="#1E293B")
+
+    def actualizar_nombre_negocio_ui(nuevo_nombre: str):
+        nom_upper = (nuevo_nombre or "LIKIO STORE").strip().upper()
+        lbl_nombre_tienda_menu.value = nom_upper
+        lbl_nombre_tienda_login.value = nom_upper
+        page.title = f"{nom_upper} - Sistema de Gestión{sufijo_modo}"
+        page.update()
+
     vista_cajas = CajasView(page, fn_solicitar_password=solicitar_password)
-    vista_inventario = InventarioView(page, solicitar_password)
-    vista_ingresos = IngresosView(
+    vista_inventario = InventarioView(
         page,
-        fn_solicitar_password=solicitar_password,
-        fn_recargar_inventario=lambda: vista_inventario.cargar_datos_inventario()
+        solicitar_password,
+        fn_recargar_categorias_pos=lambda: vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
+    )
+    vista_compras = ComprasView(
+        page,
+        fn_recargar_inventario=lambda: vista_inventario.cargar_datos_inventario(recargar_bd=True)
     )
     vista_reportes = ReportesView(
         page,
         fn_ver_nota_venta=lambda id_v, cod: vista_pos.ver_nota_venta(id_v, cod),
         fn_solicitar_password=solicitar_password,
-        fn_cargar_inventario=lambda: vista_inventario.cargar_datos_inventario()
+        fn_cargar_inventario=lambda: vista_inventario.cargar_datos_inventario(recargar_bd=True)
     )
-    vista_config = ConfigView(page)
+    vista_config = ConfigView(page, fn_actualizar_nombre_negocio=actualizar_nombre_negocio_ui)
 
     # Mapa de enrutamiento de vistas
     vistas = {
         "Ventas": vista_pos,
         "Cajas": vista_cajas,
         "Inventario": vista_inventario,
-        "Ingresos": vista_ingresos,
+        "Compras / Ingresos": vista_compras,
         "Reportes": vista_reportes,
         "Configuración": vista_config
     }
@@ -135,11 +140,13 @@ def main(page: ft.Page):
         for nombre, vista in vistas.items():
             vista.visible = (nombre == nombre_boton)
         
-        # Disparar actualización inicial según la vista seleccionada
-        if nombre_boton == "Inventario":
-            vista_inventario.cargar_datos_inventario()
-        elif nombre_boton == "Ingresos":
-            vista_ingresos.iniciar()
+        # Disparar actualización inicial según la vista seleccionada (usando caché en memoria para Ventas e Inventario)
+        if nombre_boton == "Ventas":
+            vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
+        elif nombre_boton == "Inventario":
+            vista_inventario.cargar_datos_inventario(recargar_bd=False, actualizar_ui=False)
+        elif nombre_boton == "Compras / Ingresos":
+            vista_compras.iniciar()
         elif nombre_boton == "Reportes":
             vista_reportes.refrescar_datos()
         elif nombre_boton == "Cajas":
@@ -152,7 +159,7 @@ def main(page: ft.Page):
     def aplicar_permisos_usuario():
         es_admin = (str(page.rol_usuario).strip().lower() == "admin") if getattr(page, 'rol_usuario', None) else False
         for boton in menu_lateral.content.controls:
-            if hasattr(boton, 'data') and boton.data in ["Inventario", "Ingresos", "Reportes", "Cajas", "Configuración"]:
+            if hasattr(boton, 'data') and boton.data in ["Inventario", "Compras / Ingresos", "Reportes", "Cajas", "Configuración"]:
                 boton.visible = es_admin
 
         if not es_admin:
@@ -196,7 +203,7 @@ def main(page: ft.Page):
             ft.Container(
                 content=ft.Row([
                     ft.Icon(ft.icons.LOCAL_BAR, color="#38BDF8", size=28),
-                    ft.Text(nombre_tienda, color="#F8FAFC", weight=ft.FontWeight.BOLD, size=20)
+                    lbl_nombre_tienda_menu
                 ]),
                 margin=ft.margin.only(bottom=10)
             ),
@@ -205,7 +212,7 @@ def main(page: ft.Page):
             crear_boton_menu("Ventas", ft.icons.POINT_OF_SALE_ROUNDED, cambiar_vista),
             crear_boton_menu("Cajas", ft.icons.ACCOUNT_BALANCE_WALLET_ROUNDED, cambiar_vista),
             crear_boton_menu("Inventario", ft.icons.INVENTORY_2_ROUNDED, cambiar_vista),
-            crear_boton_menu("Ingresos", ft.icons.LOCAL_SHIPPING, cambiar_vista),
+            crear_boton_menu("Compras / Ingresos", ft.icons.LOCAL_SHIPPING, cambiar_vista),
             crear_boton_menu("Reportes", ft.icons.INSERT_CHART_ROUNDED, cambiar_vista),
             crear_boton_menu("Configuración", ft.icons.SETTINGS_ROUNDED, cambiar_vista),
             
@@ -224,7 +231,7 @@ def main(page: ft.Page):
         vista_pos,
         vista_cajas,
         vista_inventario,
-        vista_ingresos,
+        vista_compras,
         vista_reportes,
         vista_config
     ], expand=True, scroll=ft.ScrollMode.AUTO, spacing=0, tight=True)
@@ -249,7 +256,6 @@ def main(page: ft.Page):
         page.id_usuario = None
         input_usuario.value = ""
         input_password.value = ""
-        
         vista_dashboard.visible = False 
         vista_login.visible = True
         page.update()
@@ -344,7 +350,7 @@ def main(page: ft.Page):
         ),
         content=ft.Column([
             ft.Icon(ft.icons.LOCAL_BAR, size=60, color="#38BDF8"),
-            ft.Text(nombre_tienda, size=26, weight=ft.FontWeight.W_800, color="#1E293B"),
+            lbl_nombre_tienda_login,
             ft.Text("Ingresa tus credenciales para continuar", color="#64748B", size=13),
             ft.Divider(color=ft.colors.TRANSPARENT, height=20),
             input_usuario,

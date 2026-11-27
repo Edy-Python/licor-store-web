@@ -6,3 +6,4 @@ fpdf2==2.7.9
 num2words==0.5.13
 python-dotenv==1.0.1
 fastapi==0.112.2
+tzdata

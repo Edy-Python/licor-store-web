@@ -1,141 +1,1538 @@
+import os
 import flet as ft
 import pandas as pd
-import os
-import threading
 from database import obtener_cursor
-from time_service import ahora_local, formatear_fecha_hora
+from time_service import ahora_local
+from .pos_view import DataManager
+
 
 class InventarioView(ft.Container):
-    def __init__(self, page: ft.Page, fn_solicitar_password):
+    def __init__(self, page: ft.Page, fn_solicitar_password, fn_recargar_categorias_pos=None):
         super().__init__()
         self.page = page
         self.fn_solicitar_password = fn_solicitar_password
+        self.fn_recargar_categorias_pos = fn_recargar_categorias_pos
         self.visible = False
-        
-        # Estilos
+
+        # Estilos de contenedor principal
         self.padding = 25
         self.bgcolor = ft.colors.WHITE
         self.border_radius = 16
         self.border = ft.border.all(1, "#E2E8F0")
-        self.shadow = ft.BoxShadow(spread_radius=0, blur_radius=25, color=ft.colors.with_opacity(0.04, ft.colors.BLACK), offset=ft.Offset(0, 8))
-        
-        # Variables de estado nativas OOP (reemplazan manejos frágiles [None])
-        self.timer_inv = None
-        self.opciones_cat = ["WHISKY", "WHISKEY", "RON","HIELO","CIGARRO", "GOLOSINA", "PISCO", "VINO", "LICOR", "TEQUILA", "CREMA", "GIN", "VODKA", "VERMOUTH", "BRANDY", "COGNAC", "ESPUMANTE", "CHAMPAGNE", "MEZCAL", "CERVEZA", "RTD", "AGUA", "GASEOSA", "ENERGIZANTE", "AGUA TÓNICA", "GINGER ALE", "JUGO"]
-        
+        self.shadow = ft.BoxShadow(
+            spread_radius=0,
+            blur_radius=25,
+            color=ft.colors.with_opacity(0.04, ft.colors.BLACK),
+            offset=ft.Offset(0, 8)
+        )
+
+        # Diccionario de estilo unificado para inputs (evita duplicar dense o height)
+        self.estilo_input = {
+            "border_color": "#CBD5E1",
+            "focused_border_color": "#2563EB",
+            "border_radius": 8,
+            "dense": True,
+            "height": 42,
+            "text_size": 13,
+            "content_padding": ft.padding.symmetric(horizontal=12, vertical=10)
+        }
+
+        self.opciones_cat_default = [
+            "WHISKY", "WHISKEY", "RON", "HIELO", "CIGARRO", "GOLOSINA", "PISCO",
+            "VINO", "LICOR", "TEQUILA", "CREMA", "GIN", "VODKA", "VERMOUTH",
+            "BRANDY", "COGNAC", "ESPUMANTE", "CHAMPAGNE", "MEZCAL", "CERVEZA",
+            "RTD", "AGUA", "GASEOSA", "ENERGIZANTE", "AGUA TÓNICA", "GINGER ALE", "JUGO"
+        ]
+        self.opciones_cat = list(self.opciones_cat_default)
+
+        # Estado Multisede Dinámico (hasta 3 almacenes), Pestaña Activa y Traslados Masivos
+        self.id_almacen_principal = 1
+        self.id_polvos_rosados = 2
+        self.lista_almacenes = []
+        self.almacen_vista_actual = "GLOBAL"  # "GLOBAL" o str(id_almacen)
+        self.catalogo_busqueda_traslado = []
+        self.mapa_stock_sedes = {}
+        self.producto_traslado_sel = None
+        self.prod_desglose_actual = None
+
+        # Carrito para Traslados Masivos y estado para Recepción con Excepciones
+        self.carrito_traslado = []
+        self.lote_recepcion_actual = None
+        self.controles_recepcion_lote = []
+        self._almacenes_inicializados = False
+        self._sedes_cargadas_bd = False
+        self._transito_cargado_bd = False
+        self._cache_traslados_sedes = ({}, {}, {})
+        self.pagina_actual = 1
+        self.items_por_pagina = 45
+
         self.file_picker_excel = ft.FilePicker(on_result=self.procesar_excel)
         self.page.overlay.append(self.file_picker_excel)
 
-        self.construir_interfaz()
+        self.snackbar = ft.SnackBar(
+            content=ft.Text("", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD),
+            bgcolor=ft.colors.BLUE_700,
+            duration=4000
+        )
+        if self.snackbar not in self.page.overlay:
+            self.page.overlay.append(self.snackbar)
 
-    def tiene_permiso(self):    
-        if getattr(self.page, 'rol_usuario', None) != "admin": 
-            self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede modificar.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+        if not DataManager._inicializado:
+            DataManager.cargar_todo()
+        self.construir_interfaz()
+        self._cargar_categorias_bd(forzar_bd=False)
+
+    def mostrar_mensaje(self, texto: str, bgcolor=ft.colors.BLUE_700, actualizar: bool = True):
+        self.snackbar.content = ft.Text(texto, color=ft.colors.WHITE, weight=ft.FontWeight.BOLD)
+        self.snackbar.bgcolor = bgcolor
+        self.snackbar.open = True
+        if actualizar:
+            self.page.update()
+
+    def tiene_permiso(self):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.mostrar_mensaje("Acceso denegado: Solo el administrador puede modificar.", ft.colors.RED)
             return False
         return True
 
-    def cargar_datos_inventario(self):
-        self.tabla_inventario.rows.clear()
-        self.page.update()
+    def _notificar_actualizacion_cache_pos(self):
+        """Refresca el caché en memoria de productos/categorías y sincroniza la vista POS sin duplicar consultas SQL."""
+        DataManager.recargar_productos()
+        DataManager.recargar_categorias()
+        if self.fn_recargar_categorias_pos:
+            self.fn_recargar_categorias_pos()
+
+    # ── GESTIÓN DINÁMICA DE CATEGORÍAS EN BASE DE DATOS (`categorias`) ──
+    def _cargar_categorias_bd(self, forzar_bd: bool = True):
+        """Sincroniza self.opciones_cat con la tabla `categorias` y el caché en memoria."""
         try:
-            cat = self.filtro_cat_inv.value
-            nom = self.filtro_nom_inv.value.strip() if self.filtro_nom_inv.value else ""
-            query = "SELECT id_producto, nombre, presentacion, stock, costo_uni_pen, costo_uni_usd, precio_uni_pen, precio_caja_pen, COALESCE(codigo_producto, ''), COALESCE(orden, 0) FROM productos WHERE 1=1"
-            params = []
-            
-            if cat == "SOLO STOCK BAJO (<= 10)": query += " AND stock <= 10"
-            elif cat and cat != "TODAS": query += " AND categoria = %s"; params.append(cat)
-            if nom: 
-                query += " AND (nombre LIKE %s OR codigo_producto LIKE %s OR codigo_barras LIKE %s)"
-                params.extend([f"%{nom}%", f"%{nom}%", f"%{nom}%"])
-            if cat == "SOLO STOCK BAJO (<= 10)": query += " ORDER BY stock ASC, orden ASC, id_producto ASC"
-            else: query += " ORDER BY orden ASC, id_producto ASC"
+            if not forzar_bd and DataManager.categorias:
+                cats_limpias = [str(c).strip().upper() for c in DataManager.categorias if str(c).strip()]
+            else:
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute("SELECT nombre FROM categorias ORDER BY nombre ASC")
+                    filas = cursor.fetchall()
 
-            with obtener_cursor() as cursor:
-                cursor.execute(query, tuple(params))
-                filas = cursor.fetchall()
-            
-            self.alerta_no_encontrado.visible = (len(filas) == 0)
-            for fila in filas:
-                stock_actual = int(fila[3])
-                id_real = fila[0]
-                nombre_prod = str(fila[1])
-                costo_pen = float(fila[4]) if fila[4] else 0.00
-                costo_usd = float(fila[5]) if fila[5] else 0.00
-                p_uni = float(fila[6]) if fila[6] else 0.00
-                p_caja = float(fila[7]) if fila[7] else 0.00
-                ord_val = fila[9]
-                
-                if stock_actual <= 0: color_alerta, icono_alerta = ft.colors.RED, ft.icons.ERROR
-                elif stock_actual <= 30: color_alerta, icono_alerta = ft.colors.ORANGE_700, ft.icons.WARNING
-                else: color_alerta, icono_alerta = ft.colors.BLACK, None
-                
-                celda_stock = ft.Row([ft.Icon(icono_alerta, color=color_alerta, size=16), ft.Text(str(stock_actual), color=color_alerta, weight=ft.FontWeight.BOLD)]) if icono_alerta else ft.Text(str(stock_actual), color=color_alerta)
-                
-                btn_ver = ft.IconButton(ft.icons.VISIBILITY, icon_color=ft.colors.GREEN, tooltip="Ver", on_click=lambda e, i=id_real: self.abrir_visualizador(i))
-                btn_kardex = ft.IconButton(ft.icons.HISTORY_EDU, icon_color=ft.colors.INDIGO_700, tooltip="Kardex", on_click=lambda e, i=id_real, n=nombre_prod: self.abrir_kardex(i, n))
-                btn_editar = ft.IconButton(ft.icons.EDIT, icon_color=ft.colors.BLUE, tooltip="Editar", on_click=lambda e, i=id_real: self.fn_solicitar_password(lambda: self.abrir_edicion(i)))
-                btn_borrar = ft.IconButton(ft.icons.DELETE, icon_color=ft.colors.RED, tooltip="Eliminar", on_click=lambda e, i=id_real, n=nombre_prod: self.fn_solicitar_password(lambda: self.confirmar_eliminacion(i, n)))
-                
-                def cambiar_orden(e, id_p=id_real):
-                    if not self.tiene_permiso(): return
-                    try:
-                        nuevo_ord = int(e.control.value.strip())
-                        if nuevo_ord > 0:
-                            self.reordenar_producto(id_p, nuevo_ord)
-                            self.cargar_datos_inventario()
-                            self.page.open(ft.SnackBar(ft.Text("✅ Posición actualizada"), bgcolor=ft.colors.GREEN))
-                    except ValueError:
-                        pass
+                    if not filas:
+                        for cat_def in self.opciones_cat_default:
+                            cursor.execute(
+                                "INSERT IGNORE INTO categorias (nombre, color_hex) VALUES (%s, %s)",
+                                (cat_def, "#64748B")
+                            )
+                        cursor.execute("SELECT nombre FROM categorias ORDER BY nombre ASC")
+                        filas = cursor.fetchall()
 
-                input_posicion = ft.TextField(
-                    value=str(ord_val), 
-                    width=65, 
-                    text_size=13, 
-                    dense=True, 
-                    text_align=ft.TextAlign.CENTER, 
-                    content_padding=ft.padding.symmetric(horizontal=2, vertical=10),
-                    on_submit=cambiar_orden
+                cats_limpias = []
+                for f in filas:
+                    nom_c = str(f[0] or "").strip().upper()
+                    if nom_c and nom_c not in cats_limpias:
+                        cats_limpias.append(nom_c)
+
+            if cats_limpias:
+                self.opciones_cat = cats_limpias
+                DataManager.categorias = list(cats_limpias)
+
+            if hasattr(self, "filtro_cat_inv"):
+                val_actual_filtro = self.filtro_cat_inv.value
+                opciones_filtro = ["TODAS", "SOLO STOCK BAJO (<= 10)"] + self.opciones_cat
+                self.filtro_cat_inv.options = [ft.dropdown.Option(c) for c in opciones_filtro]
+                self.filtro_cat_inv.value = val_actual_filtro if val_actual_filtro in opciones_filtro else "TODAS"
+        except Exception as ex:
+            print(f"Aviso sincronizando categorías desde BD: {ex}")
+
+    def agregar_categoria_bd(self, nombre_nueva: str, dropdown_objetivo: ft.Dropdown, input_nueva: ft.TextField, contenedor_nueva: ft.Container = None):
+        if not self.tiene_permiso():
+            return
+        nom_limpio = (nombre_nueva or "").strip().upper()
+        if not nom_limpio:
+            self.mostrar_mensaje("⚠️ Escribe el nombre de la nueva categoría.", ft.colors.RED)
+            return
+
+        try:
+            with obtener_cursor(commit=True) as cursor:
+                cursor.execute("SELECT id FROM categorias WHERE UPPER(TRIM(nombre)) = %s", (nom_limpio,))
+                existe = cursor.fetchone()
+                if existe:
+                    self.mostrar_mensaje(f"ℹ️ La categoría '{nom_limpio}' ya existe.", ft.colors.ORANGE_700)
+                else:
+                    cursor.execute(
+                        "INSERT INTO categorias (nombre, color_hex) VALUES (%s, %s)",
+                        (nom_limpio, "#64748B")
+                    )
+
+            self._cargar_categorias_bd()
+            dropdown_objetivo.options = [ft.dropdown.Option(c) for c in self.opciones_cat]
+            dropdown_objetivo.value = nom_limpio
+            input_nueva.value = ""
+            if contenedor_nueva is not None:
+                contenedor_nueva.visible = False
+
+            if self.fn_recargar_categorias_pos:
+                self.fn_recargar_categorias_pos()
+
+            self.mostrar_mensaje(f"✅ Categoría '{nom_limpio}' guardada en la base de datos.", ft.colors.GREEN)
+        except Exception as ex:
+            self.mostrar_mensaje(f"❌ Error al agregar categoría: {ex}", ft.colors.RED)
+
+    def eliminar_categoria_bd(self, dropdown_objetivo: ft.Dropdown):
+        if not self.tiene_permiso():
+            return
+        cat_sel = (dropdown_objetivo.value or "").strip().upper()
+        if not cat_sel:
+            self.mostrar_mensaje("⚠️ Selecciona primero en el desplegable la categoría que deseas eliminar.", ft.colors.RED)
+            return
+
+        try:
+            with obtener_cursor(commit=True) as cursor:
+                cursor.execute("DELETE FROM categorias WHERE UPPER(TRIM(nombre)) = %s", (cat_sel,))
+
+            if cat_sel in self.opciones_cat:
+                self.opciones_cat.remove(cat_sel)
+            self._cargar_categorias_bd()
+
+            dropdown_objetivo.options = [ft.dropdown.Option(c) for c in self.opciones_cat]
+            dropdown_objetivo.value = self.opciones_cat[0] if self.opciones_cat else None
+
+            if self.fn_recargar_categorias_pos:
+                self.fn_recargar_categorias_pos()
+
+            self.mostrar_mensaje(f"🗑️ Categoría '{cat_sel}' eliminada de la base de datos.", ft.colors.ORANGE_800)
+        except Exception as ex:
+            self.mostrar_mensaje(f"❌ Error al eliminar categoría: {ex}", ft.colors.RED)
+
+    # ── GESTIÓN DE SEDES DINÁMICAS, PESTAÑAS POR ALMACÉN Y MIGRACIÓN DE LOTES ──
+    def _asegurar_almacenes_base(self, forzar_bd: bool = False):
+        try:
+            if self._almacenes_inicializados and self.lista_almacenes and not forzar_bd:
+                self._construir_selector_almacenes_ui()
+                return
+
+            if not forzar_bd and len(DataManager.almacenes) >= 2:
+                almacenes = [
+                    (a["id"], a["nombre"], a["direccion"], a["tipo"])
+                    for a in DataManager.almacenes
+                ]
+            else:
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute("SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC")
+                    almacenes = cursor.fetchall()
+
+                    if not almacenes:
+                        cursor.execute(
+                            "INSERT INTO almacenes (nombre, direccion, tipo) VALUES (%s, %s, %s)",
+                            ("Almacén Principal", "Tacna", "Principal")
+                        )
+                        cursor.execute(
+                            "INSERT INTO almacenes (nombre, direccion, tipo) VALUES (%s, %s, %s)",
+                            ("Tienda Polvos Rosados", "Tacna", "Sucursal")
+                        )
+                        cursor.execute("SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC")
+                        almacenes = cursor.fetchall()
+                    elif len(almacenes) == 1:
+                        nom_unico = (almacenes[0][1] or "").lower()
+                        if "polvos" in nom_unico:
+                            cursor.execute(
+                                "INSERT INTO almacenes (nombre, direccion, tipo) VALUES (%s, %s, %s)",
+                                ("Almacén Principal", "Tacna", "Principal")
+                            )
+                        else:
+                            cursor.execute(
+                                "INSERT INTO almacenes (nombre, direccion, tipo) VALUES (%s, %s, %s)",
+                                ("Tienda Polvos Rosados", "Tacna", "Sucursal")
+                            )
+                        cursor.execute("SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC")
+                        almacenes = cursor.fetchall()
+
+            self.lista_almacenes = almacenes[:3]
+            DataManager.almacenes = [
+                {"id": int(a[0]), "nombre": str(a[1] or ""), "direccion": str(a[2] or ""), "tipo": str(a[3] or "")}
+                for a in self.lista_almacenes
+            ]
+            self._almacenes_inicializados = True
+
+            id_prin = None
+            id_polv = None
+            for a in self.lista_almacenes:
+                nom_low = (a[1] or "").lower()
+                if "principal" in nom_low and id_prin is None:
+                    id_prin = int(a[0])
+                elif ("polvos" in nom_low or "tienda" in nom_low or "rosados" in nom_low) and id_polv is None:
+                    id_polv = int(a[0])
+
+            if id_prin is None and len(self.lista_almacenes) >= 1:
+                id_prin = int(self.lista_almacenes[0][0])
+            if id_polv is None and len(self.lista_almacenes) >= 2:
+                for a in self.lista_almacenes:
+                    if int(a[0]) != id_prin:
+                        id_polv = int(a[0])
+                        break
+
+            self.id_almacen_principal = id_prin or 1
+            self.id_polvos_rosados = id_polv or 2
+
+            self.dropdown_origen_traslado.options = [
+                ft.dropdown.Option(key=str(a[0]), text=str(a[1]))
+                for a in self.lista_almacenes
+            ]
+            self.dropdown_destino_traslado.options = [
+                ft.dropdown.Option(key=str(a[0]), text=str(a[1]))
+                for a in self.lista_almacenes
+            ]
+            if not self.dropdown_origen_traslado.value:
+                self.dropdown_origen_traslado.value = str(self.id_almacen_principal)
+            if not self.dropdown_destino_traslado.value or self.dropdown_destino_traslado.value == self.dropdown_origen_traslado.value:
+                self.dropdown_destino_traslado.value = str(self.id_polvos_rosados)
+
+            self._construir_selector_almacenes_ui()
+        except Exception as ex:
+            print(f"Aviso asegurando almacenes base: {ex}")
+
+    def _estilo_pestana_almacen(self, activo: bool) -> ft.ButtonStyle:
+        if activo:
+            return ft.ButtonStyle(
+                bgcolor="#1E293B",
+                color=ft.colors.WHITE,
+                side=ft.BorderSide(1.5, "#0F172A"),
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=16, vertical=8)
+            )
+        return ft.ButtonStyle(
+            bgcolor="#F8FAFC",
+            color="#475569",
+            side=ft.BorderSide(1, "#CBD5E1"),
+            shape=ft.RoundedRectangleBorder(radius=8),
+            padding=ft.padding.symmetric(horizontal=16, vertical=8)
+        )
+
+    def _construir_selector_almacenes_ui(self):
+        if not hasattr(self, "fila_selector_almacenes"):
+            return
+
+        botones = [
+            ft.OutlinedButton(
+                "Todos los Almacenes (Global)",
+                icon=ft.icons.PUBLIC,
+                data="GLOBAL",
+                height=38,
+                style=self._estilo_pestana_almacen(self.almacen_vista_actual == "GLOBAL"),
+                on_click=self.cambiar_vista_almacen
+            )
+        ]
+
+        iconos_sedes = [ft.icons.WAREHOUSE_OUTLINED, ft.icons.STOREFRONT_OUTLINED, ft.icons.DOMAIN_OUTLINED]
+        for idx, a in enumerate(self.lista_almacenes[:3]):
+            clave_alm = str(a[0])
+            nom_alm = str(a[1])
+            botones.append(
+                ft.OutlinedButton(
+                    nom_alm,
+                    icon=iconos_sedes[idx % len(iconos_sedes)],
+                    data=clave_alm,
+                    height=38,
+                    style=self._estilo_pestana_almacen(self.almacen_vista_actual == clave_alm),
+                    on_click=self.cambiar_vista_almacen
                 )
+            )
 
-                self.tabla_inventario.rows.append(ft.DataRow(cells=[
-                    ft.DataCell(input_posicion), 
-                    ft.DataCell(ft.Text(nombre_prod, color=color_alerta, weight=ft.FontWeight.BOLD if stock_actual <= 0 else ft.FontWeight.NORMAL)), 
-                    ft.DataCell(ft.Text(str(fila[2]), color=color_alerta)), ft.DataCell(celda_stock), 
-                    ft.DataCell(ft.Text(f"{costo_pen:.2f}", color=ft.colors.RED_700, weight=ft.FontWeight.BOLD)), ft.DataCell(ft.Text(f"{costo_usd:.2f}", color=ft.colors.RED_700, weight=ft.FontWeight.BOLD)),
-                    ft.DataCell(ft.Text(f"{p_uni:.2f}", color=color_alerta)), ft.DataCell(ft.Text(f"{p_caja:.2f}", color=color_alerta)),
-                    ft.DataCell(ft.Row([btn_ver, btn_kardex, btn_editar, btn_borrar], spacing=0))
-                ]))
-            self.page.update()
+        self.fila_selector_almacenes.controls = botones
+
+    def cambiar_vista_almacen(self, e):
+        """Cambia la pestaña de almacén y filtra en memoria sin consultar MySQL."""
+        nueva_vista = e.control.data or "GLOBAL"
+        self.almacen_vista_actual = nueva_vista
+
+        if nueva_vista == "GLOBAL":
+            self.lbl_header_stock.value = "Stock Total"
+        else:
+            nom_sede = "Stock Sede"
+            for a in self.lista_almacenes:
+                if str(a[0]) == str(nueva_vista):
+                    nom_sede = f"Stock ({a[1]})"
+                    break
+            self.lbl_header_stock.value = nom_sede
+
+        self._construir_selector_almacenes_ui()
+        self.pagina_actual = 1
+        self.filtrar_tabla_inventario_memoria(actualizar_ui=True, reiniciar_pagina=False)
+
+    def _calcular_stock_por_sede_memoria(self, consultar_bd: bool = True):
+        """
+        Calcula el desglose de stock por almacén utilizando DataManager.productos en memoria
+        y la agregación de traslados (reutilizando caché cuando consultar_bd=False).
+        """
+        if not consultar_bd and self._sedes_cargadas_bd:
+            recibidos_por_alm, salidos_por_alm, en_transito_por_prod = self._cache_traslados_sedes
+        else:
+            recibidos_por_alm = {}
+            salidos_por_alm = {}
+            en_transito_por_prod = {}
+
+            try:
+                with obtener_cursor() as cursor:
+                    cursor.execute("""
+                        SELECT id_producto, id_almacen_origen, id_almacen_destino, estado, SUM(cantidad)
+                        FROM traslados
+                        GROUP BY id_producto, id_almacen_origen, id_almacen_destino, estado
+                    """)
+                    for id_p, id_orig, id_dest, est, suma_cant in cursor.fetchall():
+                        id_p = int(id_p)
+                        id_o = int(id_orig or 0)
+                        id_d = int(id_dest or 0)
+                        cant_val = int(suma_cant or 0)
+                        est_up = str(est or "").strip().upper()
+
+                        if est_up == "RECIBIDO":
+                            recibidos_por_alm[(id_p, id_d)] = recibidos_por_alm.get((id_p, id_d), 0) + cant_val
+                        if est_up in ("EN TRANSITO", "RECIBIDO", "EXTRAVIADO", "NO LLEGO", "NO LLEGÓ"):
+                            salidos_por_alm[(id_p, id_o)] = salidos_por_alm.get((id_p, id_o), 0) + cant_val
+                        if est_up == "EN TRANSITO":
+                            en_transito_por_prod[id_p] = en_transito_por_prod.get(id_p, 0) + cant_val
+                self._cache_traslados_sedes = (recibidos_por_alm, salidos_por_alm, en_transito_por_prod)
+                self._sedes_cargadas_bd = True
+            except Exception as ex:
+                print(f"Aviso calculando desglose de traslados: {ex}")
+
+        almacenes_activos = self.lista_almacenes[:3]
+        self.mapa_stock_sedes = {}
+        self.catalogo_busqueda_traslado = []
+
+        for prod in DataManager.productos:
+            id_p = prod["id_producto"]
+            stock_total = max(0, int(prod["stock"]))
+            por_almacen = {}
+            suma_secundarios = 0
+            restante = stock_total
+
+            for a in almacenes_activos:
+                id_a = int(a[0])
+                if id_a == self.id_almacen_principal:
+                    continue
+                rec = recibidos_por_alm.get((id_p, id_a), 0)
+                sal = salidos_por_alm.get((id_p, id_a), 0)
+                neto_a = max(0, rec - sal)
+                st_a = min(restante, neto_a)
+                restante = max(0, restante - st_a)
+                suma_secundarios += st_a
+                por_almacen[id_a] = {
+                    "id": id_a,
+                    "nombre": str(a[1] or f"Almacén #{id_a}"),
+                    "direccion": str(a[2] or "Tacna"),
+                    "tipo": str(a[3] or "Sucursal"),
+                    "stock": st_a
+                }
+
+            stock_principal = max(0, stock_total - suma_secundarios)
+            nom_prin = "Almacén Principal"
+            dir_prin = "Tacna"
+            tipo_prin = "Principal"
+            for a in almacenes_activos:
+                if int(a[0]) == self.id_almacen_principal:
+                    nom_prin = str(a[1] or "Almacén Principal")
+                    dir_prin = str(a[2] or "Tacna")
+                    tipo_prin = str(a[3] or "Principal")
+                    break
+
+            por_almacen[self.id_almacen_principal] = {
+                "id": self.id_almacen_principal,
+                "nombre": nom_prin,
+                "direccion": dir_prin,
+                "tipo": tipo_prin,
+                "stock": stock_principal
+            }
+
+            lista_desglose = []
+            for a in almacenes_activos:
+                id_a = int(a[0])
+                if id_a in por_almacen:
+                    lista_desglose.append(por_almacen[id_a])
+
+            st_polvos = por_almacen.get(self.id_polvos_rosados, {}).get("stock", 0)
+            desglose_obj = {
+                "principal": stock_principal,
+                "polvos": st_polvos,
+                "total": stock_total,
+                "en_transito": en_transito_por_prod.get(id_p, 0),
+                "por_almacen": por_almacen,
+                "lista_almacenes": lista_desglose
+            }
+            self.mapa_stock_sedes[id_p] = desglose_obj
+            self.catalogo_busqueda_traslado.append({
+                "id": id_p,
+                "nombre": prod["nombre"],
+                "presentacion": prod["presentacion"],
+                "stock_total": stock_total,
+                "stock_principal": stock_principal,
+                "stock_polvos": st_polvos,
+                "por_almacen": por_almacen,
+                "codigo_producto": prod["codigo_producto"],
+                "codigo_barras": prod["codigo_barras"],
+                "_search_blob": prod["_search_blob"]
+            })
+
+    def abrir_desglose_almacenes(self, id_prod: int, nombre_prod: str, pres_prod: str, stock_total: int):
+        desglose = self.mapa_stock_sedes.get(id_prod)
+        if not desglose:
+            desglose = {
+                "principal": stock_total,
+                "polvos": 0,
+                "total": stock_total,
+                "en_transito": 0,
+                "por_almacen": {},
+                "lista_almacenes": [
+                    {"id": a[0], "nombre": a[1], "direccion": a[2] or "Tacna", "tipo": a[3] or "Sede", "stock": stock_total if idx == 0 else 0}
+                    for idx, a in enumerate(self.lista_almacenes[:3])
+                ]
+            }
+
+        self.prod_desglose_actual = {
+            "id": id_prod,
+            "nombre": nombre_prod,
+            "presentacion": pres_prod,
+            "stock_total": desglose["total"],
+            "stock_principal": desglose["principal"],
+            "stock_polvos": desglose["polvos"],
+            "por_almacen": desglose["por_almacen"]
+        }
+
+        self.lbl_titulo_desglose.value = f"{nombre_prod} ({pres_prod})"
+        self.lbl_resumen_desglose.value = (
+            f"Stock Total Disponible: {desglose['total']} uds"
+            + (f"  |  🚚 En Tránsito: {desglose['en_transito']} uds" if desglose.get("en_transito", 0) > 0 else "")
+        )
+
+        tarjetas_sedes = []
+        lista_sedes = desglose.get("lista_almacenes", [])[:3]
+        col_md = 12 // max(1, len(lista_sedes))
+
+        paleta = [
+            {"bg": "#EFF6FF", "border": "#BFDBFE", "icon": ft.icons.WAREHOUSE_ROUNDED, "color": "#1D4ED8"},
+            {"bg": "#F0FDF4", "border": "#BBF7D0", "icon": ft.icons.STOREFRONT_ROUNDED, "color": "#047857"},
+            {"bg": "#FEF3C7", "border": "#FDE68A", "icon": ft.icons.DOMAIN_ROUNDED, "color": "#B45309"},
+        ]
+
+        for idx, info_alm in enumerate(lista_sedes):
+            est = paleta[idx % len(paleta)]
+            st_sede = int(info_alm.get("stock", 0))
+            tarjetas_sedes.append(
+                ft.Container(
+                    col={"sm": 12, "md": col_md},
+                    padding=16,
+                    bgcolor=est["bg"],
+                    border_radius=12,
+                    border=ft.border.all(1.5, est["border"]),
+                    content=ft.Column([
+                        ft.Row([
+                            ft.Icon(est["icon"], color=est["color"], size=22),
+                            ft.Column([
+                                ft.Text(str(info_alm["nombre"]), size=14, weight=ft.FontWeight.BOLD, color="#0F172A"),
+                                ft.Text(f"{info_alm.get('tipo', 'Sede')} • {info_alm.get('direccion', 'Tacna')}", size=11, color="#64748B")
+                            ], spacing=1, expand=True)
+                        ], spacing=8),
+                        ft.Divider(height=10, color=est["border"]),
+                        ft.Row([
+                            ft.Text("Stock disponible:", size=12, color="#475569"),
+                            ft.Text(f"{st_sede} uds", size=20, weight=ft.FontWeight.W_800, color=est["color"])
+                        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+                    ], spacing=6, tight=True)
+                )
+            )
+
+        self.fila_tarjetas_desglose.controls = tarjetas_sedes
+        self.dialogo_desglose_almacenes.open = True
+        self.page.update()
+
+    def cerrar_desglose_almacenes(self, e=None):
+        self.dialogo_desglose_almacenes.open = False
+        self.page.update()
+
+    def ir_a_traslado_desde_desglose(self, e=None):
+        prod_sel = self.prod_desglose_actual
+        self.dialogo_desglose_almacenes.open = False
+        self.abrir_modal_traslado(prod_sel)
+
+    def limpiar_busqueda_inventario(self, e=None):
+        self.filtro_nom_inv.value = ""
+        self.pagina_actual = 1
+        self.filtrar_tabla_inventario_memoria(actualizar_ui=True, reiniciar_pagina=False)
+
+    def cambiar_pagina_inventario(self, delta: int):
+        self.pagina_actual = max(1, self.pagina_actual + delta)
+        self.filtrar_tabla_inventario_memoria(actualizar_ui=True, reiniciar_pagina=False)
+
+    def cargar_datos_inventario(self, recargar_bd: bool = False, actualizar_ui: bool = True):
+        """
+        Sincroniza la vista de inventario con el caché en memoria (DataManager) y recalcula
+        el stock por sede. Solo vuelve a consultar MySQL cuando recargar_bd=True
+        o cuando el caché aún no ha sido cargado (0 consultas SQL al navegar a la pestaña).
+        """
+        try:
+            self._asegurar_almacenes_base(forzar_bd=recargar_bd)
+            if recargar_bd or not DataManager.productos:
+                DataManager.recargar_productos()
+            if recargar_bd or not DataManager.categorias:
+                self._cargar_categorias_bd(forzar_bd=True)
+            else:
+                self._cargar_categorias_bd(forzar_bd=False)
+
+            consultar_sql_traslados = bool(recargar_bd or not self._sedes_cargadas_bd)
+            self._calcular_stock_por_sede_memoria(consultar_bd=consultar_sql_traslados)
+            if recargar_bd or not self._transito_cargado_bd:
+                self.cargar_traslados_en_transito(actualizar_ui=False)
+                self._transito_cargado_bd = True
+            if recargar_bd and self.fn_recargar_categorias_pos:
+                self.fn_recargar_categorias_pos()
+
+            self.filtrar_tabla_inventario_memoria(actualizar_ui=actualizar_ui, reiniciar_pagina=False)
         except Exception as e:
-            self.page.open(ft.SnackBar(ft.Text("Error cargando inventario.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            print(f"Error cargando inventario: {e}")
+            self.mostrar_mensaje("Error cargando inventario.", ft.colors.RED)
 
-    # --- KARDEX Y VISUALIZADOR ---
-    def abrir_visualizador(self, id_prod):
+    def filtrar_tabla_inventario_memoria(self, e=None, actualizar_ui: bool = True, reiniciar_pagina: bool = True):
+        """
+        Filtra sobre el 100 % del catálogo en memoria y renderiza de forma paginada (45 registros por página)
+        para apertura y búsqueda instantáneas (0 consultas SELECT a MySQL).
+        """
+        if e is not None or reiniciar_pagina:
+            self.pagina_actual = 1
+
+        cat = self.filtro_cat_inv.value
+        nom_q = (self.filtro_nom_inv.value or "").strip().lower()
+        tokens = nom_q.split() if nom_q else []
+
+        es_vista_global = (self.almacen_vista_actual == "GLOBAL")
+        id_alm_filtro = int(self.almacen_vista_actual) if not es_vista_global and str(self.almacen_vista_actual).isdigit() else None
+
+        # Filtrar lista en memoria (100 % del catálogo)
+        productos_filtrados = []
+        for p in DataManager.productos:
+            if cat and cat not in ("TODAS", "SOLO STOCK BAJO (<= 10)"):
+                if p["categoria"].upper() != cat.upper():
+                    continue
+            if tokens:
+                blob = p["_search_blob"]
+                if not all(t in blob for t in tokens):
+                    continue
+            if cat == "SOLO STOCK BAJO (<= 10)":
+                if es_vista_global or id_alm_filtro is None:
+                    st_eval = p["stock"]
+                else:
+                    desg_p = self.mapa_stock_sedes.get(p["id_producto"], {})
+                    info_s = desg_p.get("por_almacen", {}).get(id_alm_filtro)
+                    st_eval = int(info_s["stock"]) if info_s else 0
+                if st_eval > 10:
+                    continue
+            productos_filtrados.append(p)
+
+        # Ordenamiento en memoria
+        if cat == "SOLO STOCK BAJO (<= 10)":
+            productos_filtrados.sort(key=lambda x: (x["stock"], x["orden"], x["id_producto"]))
+        else:
+            productos_filtrados.sort(key=lambda x: (x["orden"], x["id_producto"]))
+
+        total_filtrados = len(productos_filtrados)
+        if total_filtrados == 0:
+            self.pagina_actual = 1
+            total_paginas = 1
+            lote_pagina = []
+        else:
+            total_paginas = max(1, (total_filtrados + self.items_por_pagina - 1) // self.items_por_pagina)
+            if self.pagina_actual > total_paginas:
+                self.pagina_actual = total_paginas
+            if self.pagina_actual < 1:
+                self.pagina_actual = 1
+            inicio_idx = (self.pagina_actual - 1) * self.items_por_pagina
+            fin_idx = inicio_idx + self.items_por_pagina
+            lote_pagina = productos_filtrados[inicio_idx:fin_idx]
+
+        nuevas_filas = []
+        for prod in lote_pagina:
+            id_real = prod["id_producto"]
+            nombre_prod = prod["nombre"]
+            pres_prod = prod["presentacion"]
+            stock_global = prod["stock"]
+            costo_pen = prod["costo_uni_pen"]
+            costo_usd = prod["costo_uni_usd"]
+            p_uni = prod["precio_uni_pen"]
+            p_empaque = prod["precio_caja_pen"]
+            ord_val = prod["orden"]
+            cant_empaques_extra = len(prod.get("empaques", []))
+
+            desglose = self.mapa_stock_sedes.get(
+                id_real,
+                {"principal": stock_global, "polvos": 0, "total": stock_global, "por_almacen": {}}
+            )
+
+            if es_vista_global or id_alm_filtro is None:
+                stock_mostrar = stock_global
+            else:
+                info_sede = desglose.get("por_almacen", {}).get(id_alm_filtro)
+                stock_mostrar = int(info_sede["stock"]) if info_sede else 0
+
+            if cat == "SOLO STOCK BAJO (<= 10)" and stock_mostrar > 10:
+                continue
+
+            if stock_mostrar <= 0:
+                color_alerta, icono_alerta, bg_stock = ft.colors.RED_700, ft.icons.ERROR_OUTLINE, "#FEF2F2"
+            elif stock_mostrar <= 10:
+                color_alerta, icono_alerta, bg_stock = ft.colors.ORANGE_800, ft.icons.WARNING_AMBER_ROUNDED, "#FFFBEB"
+            else:
+                color_alerta, icono_alerta, bg_stock = "#0F172A", None, "#F8FAFC"
+
+            celda_stock = ft.Container(
+                width=110,
+                padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                bgcolor=bg_stock,
+                border_radius=8,
+                border=ft.border.all(1, "#E2E8F0"),
+                alignment=ft.alignment.center,
+                content=ft.Row(
+                    [
+                        ft.Icon(icono_alerta, color=color_alerta, size=15),
+                        ft.Text(f"{stock_mostrar} uds", color=color_alerta, weight=ft.FontWeight.BOLD, size=13)
+                    ] if icono_alerta else [
+                        ft.Text(f"{stock_mostrar} uds", color=color_alerta, weight=ft.FontWeight.W_600, size=13)
+                    ],
+                    spacing=4,
+                    alignment=ft.MainAxisAlignment.CENTER,
+                    tight=True
+                )
+            )
+
+            prod_info = {
+                "id": id_real,
+                "nombre": nombre_prod,
+                "presentacion": pres_prod,
+                "stock_total": stock_global,
+                "stock_principal": desglose["principal"],
+                "stock_polvos": desglose["polvos"],
+                "por_almacen": desglose.get("por_almacen", {})
+            }
+
+            btn_almacenes = ft.IconButton(
+                ft.icons.WAREHOUSE_OUTLINED,
+                icon_color="#0D9488",
+                icon_size=19,
+                tooltip="Ver desglose por almacén (Multisede)",
+                on_click=lambda e, i=id_real, n=nombre_prod, pr=pres_prod, st=stock_global: self.abrir_desglose_almacenes(i, n, pr, st)
+            )
+            btn_trasladar = ft.IconButton(
+                ft.icons.LOCAL_SHIPPING,
+                icon_color="#2563EB",
+                icon_size=19,
+                tooltip="Agregar a Traslado Masivo",
+                on_click=lambda e, p=prod_info: self.abrir_modal_traslado(p)
+            )
+            btn_ver = ft.IconButton(
+                ft.icons.VISIBILITY,
+                icon_color=ft.colors.GREEN,
+                icon_size=19,
+                tooltip="Ver información del producto",
+                on_click=lambda e, i=id_real: self.abrir_visualizador(i)
+            )
+            btn_kardex = ft.IconButton(
+                ft.icons.HISTORY_EDU,
+                icon_color=ft.colors.INDIGO_700,
+                icon_size=19,
+                tooltip="Kardex",
+                on_click=lambda e, i=id_real, n=nombre_prod: self.abrir_kardex(i, n)
+            )
+            btn_editar = ft.IconButton(
+                ft.icons.EDIT,
+                icon_color=ft.colors.BLUE,
+                icon_size=19,
+                tooltip="Editar producto y empaques",
+                on_click=lambda e, i=id_real: self.fn_solicitar_password(lambda: self.abrir_edicion(i))
+            )
+            btn_borrar = ft.IconButton(
+                ft.icons.DELETE,
+                icon_color=ft.colors.RED,
+                icon_size=19,
+                tooltip="Eliminar",
+                on_click=lambda e, i=id_real, n=nombre_prod: self.fn_solicitar_password(lambda: self.confirmar_eliminacion(i, n))
+            )
+
+            def cambiar_orden(ev, id_p=id_real):
+                if not self.tiene_permiso():
+                    return
+                try:
+                    nuevo_ord = int(ev.control.value.strip())
+                    if nuevo_ord > 0:
+                        self.reordenar_producto(id_p, nuevo_ord)
+                        self._notificar_actualizacion_cache_pos()
+                        self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
+                        self.mostrar_mensaje("✅ Posición actualizada", ft.colors.GREEN)
+                except ValueError:
+                    pass
+
+            input_posicion = ft.TextField(
+                value=str(ord_val),
+                width=58,
+                height=34,
+                text_size=12,
+                dense=True,
+                text_align=ft.TextAlign.CENTER,
+                content_padding=ft.padding.symmetric(horizontal=4, vertical=6),
+                on_submit=cambiar_orden
+            )
+
+            txt_empaque_celda = f"S/ {p_empaque:.2f}" + (f" (+{cant_empaques_extra})" if cant_empaques_extra > 0 else "")
+
+            nuevas_filas.append(ft.DataRow(cells=[
+                ft.DataCell(ft.Container(width=62, alignment=ft.alignment.center_left, content=input_posicion)),
+                ft.DataCell(ft.Container(
+                    width=230,
+                    padding=ft.padding.symmetric(vertical=4, horizontal=4),
+                    content=ft.Text(
+                        nombre_prod,
+                        color=color_alerta if stock_mostrar <= 0 else "#0F172A",
+                        weight=ft.FontWeight.BOLD if stock_mostrar <= 0 else ft.FontWeight.W_500,
+                        size=13,
+                        max_lines=2,
+                        overflow=ft.TextOverflow.ELLIPSIS
+                    )
+                )),
+                ft.DataCell(ft.Container(
+                    width=105,
+                    padding=ft.padding.symmetric(horizontal=4),
+                    content=ft.Text(pres_prod, color="#475569", size=12)
+                )),
+                ft.DataCell(ft.Container(width=120, padding=ft.padding.symmetric(horizontal=6), content=celda_stock)),
+                ft.DataCell(ft.Container(
+                    width=85,
+                    alignment=ft.alignment.center_right,
+                    padding=ft.padding.symmetric(horizontal=6),
+                    content=ft.Text(f"S/ {costo_pen:.2f}", color=ft.colors.RED_700, weight=ft.FontWeight.BOLD, size=13)
+                )),
+                ft.DataCell(ft.Container(
+                    width=80,
+                    alignment=ft.alignment.center_right,
+                    padding=ft.padding.symmetric(horizontal=6),
+                    content=ft.Text(f"$ {costo_usd:.2f}", color=ft.colors.RED_700, weight=ft.FontWeight.BOLD, size=13)
+                )),
+                ft.DataCell(ft.Container(
+                    width=85,
+                    alignment=ft.alignment.center_right,
+                    padding=ft.padding.symmetric(horizontal=6),
+                    content=ft.Text(f"S/ {p_uni:.2f}", color="#0F172A", weight=ft.FontWeight.W_500, size=13)
+                )),
+                ft.DataCell(ft.Container(
+                    width=95,
+                    alignment=ft.alignment.center_right,
+                    padding=ft.padding.symmetric(horizontal=6),
+                    content=ft.Text(txt_empaque_celda, color="#0F172A", weight=ft.FontWeight.W_500, size=13)
+                )),
+                ft.DataCell(ft.Container(
+                    width=215,
+                    content=ft.Row([btn_almacenes, btn_trasladar, btn_ver, btn_kardex, btn_editar, btn_borrar], spacing=0)
+                ))
+            ]))
+
+        self.alerta_no_encontrado.visible = (total_filtrados == 0)
+        self.tabla_inventario.rows = nuevas_filas
+        if hasattr(self, "lbl_info_paginacion_inv"):
+            if total_filtrados == 0:
+                self.lbl_info_paginacion_inv.value = "Página 0 de 0 (0 productos)"
+                self.btn_pag_anterior.disabled = True
+                self.btn_pag_siguiente.disabled = True
+            else:
+                ini_mostrado = ((self.pagina_actual - 1) * self.items_por_pagina) + 1
+                fin_mostrado = min(total_filtrados, self.pagina_actual * self.items_por_pagina)
+                self.lbl_info_paginacion_inv.value = (
+                    f"Página {self.pagina_actual} de {total_paginas}  •  Mostrando {ini_mostrado}–{fin_mostrado} de {total_filtrados} productos"
+                )
+                self.btn_pag_anterior.disabled = (self.pagina_actual <= 1)
+                self.btn_pag_siguiente.disabled = (self.pagina_actual >= total_paginas)
+        if actualizar_ui:
+            self.page.update()
+
+    # ── TRASLADOS MASIVOS (CARRITO) Y RECEPCIÓN CON EXCEPCIONES (MERMAS) ──
+    def cargar_traslados_en_transito(self, actualizar_ui: bool = True):
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("""
-                SELECT nombre, presentacion, categoria, grupo_surtido, costo_uni_pen, costo_uni_usd, costo_pack4_pen, costo_pack4_usd, costo_six_pen, costo_six_usd, costo_caja_pen, costo_caja_usd, costo_pack15_pen, costo_pack15_usd, costo_plancha_pen, costo_plancha_usd, precio_uni_pen, precio_uni_usd, precio_pack4_pen, precio_pack4_usd, precio_six_pen, precio_six_usd, precio_caja_pen, precio_caja_usd, precio_pack15_pen, precio_pack15_usd, precio_plancha_pen, precio_plancha_usd, stock, COALESCE(codigo_barras, '')
-                FROM productos WHERE id_producto = %s
-                """, (id_prod,))
-                datos = cursor.fetchone()
-            if not datos: return
-            (n, pres, cat, grupo_sur, c_u_pen, c_u_usd, c_p4_pen, c_p4_usd, c_s_pen, c_s_usd, c_c_pen, c_c_usd, c_p15_pen, c_p15_usd, c_pl_pen, c_pl_usd, p_u_pen, p_u_usd, p_p4_pen, p_p4_usd, p_s_pen, p_s_usd, p_c_pen, p_c_usd, p_p15_pen, p_p15_usd, p_pl_pen, p_pl_usd, stock_act, cod_barras) = datos
-        except Exception: return
+                    SELECT t.id,
+                           COALESCE(NULLIF(TRIM(t.codigo_lote), ''), CONCAT('IND-', t.id)) AS lote_key,
+                           t.id_producto,
+                           p.nombre,
+                           p.presentacion,
+                           t.id_almacen_origen,
+                           COALESCE(ao.nombre, CONCAT('Almacén #', t.id_almacen_origen)) AS origen_nombre,
+                           t.id_almacen_destino,
+                           COALESCE(ad.nombre, CONCAT('Almacén #', t.id_almacen_destino)) AS destino_nombre,
+                           t.cantidad,
+                           t.estado,
+                           t.fecha_salida
+                    FROM traslados t
+                    JOIN productos p ON t.id_producto = p.id_producto
+                    LEFT JOIN almacenes ao ON t.id_almacen_origen = ao.id
+                    LEFT JOIN almacenes ad ON t.id_almacen_destino = ad.id
+                    WHERE t.estado = 'EN TRANSITO'
+                    ORDER BY t.id DESC
+                """)
+                filas = cursor.fetchall()
 
-        def text_ro(label, value): return ft.TextField(label=label, value=value, read_only=True, border_color=ft.colors.GREY_300, col={"sm": 4, "md": 2})
+            lotes_map = {}
+            orden_lotes = []
+            for fila in filas:
+                (id_t, lote_key, id_prod, nom_prod, pres_prod,
+                 id_orig, nom_orig, id_dest, nom_dest,
+                 cant, estado, f_salida) = fila
+
+                if lote_key not in lotes_map:
+                    orden_lotes.append(lote_key)
+                    lotes_map[lote_key] = {
+                        "codigo_lote": lote_key,
+                        "id_origen": int(id_orig or 0),
+                        "origen_nombre": str(nom_orig),
+                        "id_destino": int(id_dest or 0),
+                        "destino_nombre": str(nom_dest),
+                        "fecha_salida": str(f_salida)[:19] if f_salida else "-",
+                        "total_unidades": 0,
+                        "items": []
+                    }
+
+                lotes_map[lote_key]["total_unidades"] += int(cant or 0)
+                lotes_map[lote_key]["items"].append({
+                    "id_traslado": int(id_t),
+                    "id_producto": int(id_prod),
+                    "nombre": str(nom_prod),
+                    "presentacion": str(pres_prod),
+                    "cantidad": int(cant or 0)
+                })
+
+            total_lotes = len(orden_lotes)
+            self.lbl_sin_transito.visible = (total_lotes == 0)
+            self.badge_contador_transito.value = f"{total_lotes} lote(s) en tránsito ({len(filas)} ítem(s))"
+            self.badge_contador_transito_container.bgcolor = "#FEF3C7" if total_lotes > 0 else "#F1F5F9"
+            self.badge_contador_transito.color = "#92400E" if total_lotes > 0 else "#64748B"
+
+            nuevas_filas = []
+            for lk in orden_lotes:
+                lote = lotes_map[lk]
+                cant_items = len(lote["items"])
+                primeros_nombres = ", ".join(
+                    f"{it['nombre']} (x{it['cantidad']})" for it in lote["items"][:2]
+                )
+                if cant_items > 2:
+                    primeros_nombres += f" y {cant_items - 2} más..."
+
+                chip_estado = ft.Container(
+                    content=ft.Text("EN TRÁNSITO", size=11, weight=ft.FontWeight.BOLD, color="#92400E"),
+                    bgcolor="#FEF3C7",
+                    border=ft.border.all(1, "#F59E0B"),
+                    padding=ft.padding.symmetric(horizontal=10, vertical=4),
+                    border_radius=12
+                )
+
+                btn_revisar = ft.ElevatedButton(
+                    "Revisar y Recibir Lote",
+                    icon=ft.icons.FACT_CHECK_OUTLINED,
+                    style=ft.ButtonStyle(
+                        bgcolor="#059669",
+                        color=ft.colors.WHITE,
+                        shape=ft.RoundedRectangleBorder(radius=8),
+                        padding=ft.padding.symmetric(horizontal=12, vertical=6)
+                    ),
+                    height=34,
+                    on_click=lambda e, datos_lote=lote: self.abrir_modal_recepcion_lote(datos_lote)
+                )
+
+                nuevas_filas.append(
+                    ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(lote["codigo_lote"], weight=ft.FontWeight.BOLD, size=12, color="#1E293B")),
+                        ft.DataCell(ft.Column([
+                            ft.Text(f"{cant_items} producto(s) • {lote['total_unidades']} uds", size=12, weight=ft.FontWeight.BOLD, color="#0F172A"),
+                            ft.Text(primeros_nombres, size=11, color="#64748B", max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+                        ], spacing=1, alignment=ft.MainAxisAlignment.CENTER)),
+                        ft.DataCell(ft.Text(lote["origen_nombre"], size=13)),
+                        ft.DataCell(ft.Text(lote["destino_nombre"], size=13, weight=ft.FontWeight.W_600, color="#2563EB")),
+                        ft.DataCell(ft.Text(f"{lote['total_unidades']} uds", size=13, weight=ft.FontWeight.BOLD)),
+                        ft.DataCell(ft.Text(lote["fecha_salida"], size=12, color="#64748B")),
+                        ft.DataCell(chip_estado),
+                        ft.DataCell(btn_revisar)
+                    ])
+                )
+
+            self.tabla_en_transito.rows = nuevas_filas
+            if actualizar_ui:
+                self.page.update()
+        except Exception as ex:
+            print(f"Error cargando traslados en tránsito: {ex}")
+
+    def abrir_modal_traslado(self, prod_preseleccionado=None):
+        if not self.tiene_permiso():
+            return
+        self._asegurar_almacenes_base()
+        self.input_cantidad_traslado.value = "1"
+        self.lista_resultados_traslado.controls.clear()
+        self.contenedor_resultados_traslado.visible = False
+
+        if prod_preseleccionado:
+            self.seleccionar_producto_traslado(prod_preseleccionado, actualizar=False)
+            self.agregar_item_carrito_traslado(None, actualizar_ui=False)
+        else:
+            self.producto_traslado_sel = None
+            self.input_buscar_prod_traslado.value = ""
+            self.lbl_prod_traslado_sel.value = "Ningún producto seleccionado (busca arriba por texto para agregar al carrito)"
+            self.lbl_prod_traslado_sel.color = "#64748B"
+
+        self._renderizar_carrito_traslado()
+        self.dialogo_traslado.open = True
+        self.page.update()
+
+    def cerrar_modal_traslado(self, e=None):
+        self.dialogo_traslado.open = False
+        self.page.update()
+
+    def limpiar_buscador_traslado(self, e=None):
+        self.producto_traslado_sel = None
+        self.input_buscar_prod_traslado.value = ""
+        self.lbl_prod_traslado_sel.value = "Ningún producto seleccionado (busca arriba por texto para agregar al carrito)"
+        self.lbl_prod_traslado_sel.color = "#64748B"
+        self.lista_resultados_traslado.controls.clear()
+        self.contenedor_resultados_traslado.visible = False
+        self.page.update()
+
+    def filtrar_productos_traslado(self, e=None):
+        """Filtra productos en memoria para el carrito de traslados."""
+        texto = (self.input_buscar_prod_traslado.value or "").strip().lower()
+        self.lista_resultados_traslado.controls.clear()
+
+        if not texto:
+            self.contenedor_resultados_traslado.visible = False
+            self.page.update()
+            return
+
+        tokens = texto.split()
+        id_orig_sel = int(self.dropdown_origen_traslado.value) if (self.dropdown_origen_traslado.value and str(self.dropdown_origen_traslado.value).isdigit()) else self.id_almacen_principal
+
+        coincidencias = [
+            p for p in self.catalogo_busqueda_traslado
+            if all(t in p["_search_blob"] for t in tokens)
+        ][:25]
+
+        if not coincidencias:
+            self.lista_resultados_traslado.controls.append(
+                ft.Container(
+                    padding=8,
+                    content=ft.Text("No se encontraron productos coincidentes.", size=12, color=ft.colors.GREY_600)
+                )
+            )
+        else:
+            for prod in coincidencias:
+                st_origen = prod.get("por_almacen", {}).get(id_orig_sel, {}).get("stock", prod.get("stock_total", 0))
+                self.lista_resultados_traslado.controls.append(
+                    ft.Container(
+                        padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                        border=ft.border.only(bottom=ft.border.BorderSide(1, "#E2E8F0")),
+                        ink=True,
+                        on_click=lambda ev, p=prod: self.seleccionar_producto_traslado(p),
+                        content=ft.Row([
+                            ft.Icon(ft.icons.INVENTORY_2_OUTLINED, size=16, color="#2563EB"),
+                            ft.Text(
+                                f"{prod['nombre']} ({prod['presentacion']})",
+                                size=12,
+                                weight=ft.FontWeight.BOLD,
+                                expand=True
+                            ),
+                            ft.Text(
+                                f"Disp. Origen: {st_origen} uds",
+                                size=11,
+                                color="#1E3A8A" if st_origen > 0 else ft.colors.RED_700,
+                                weight=ft.FontWeight.W_600
+                            )
+                        ])
+                    )
+                )
+
+        self.contenedor_resultados_traslado.visible = True
+        self.page.update()
+
+    def seleccionar_producto_traslado(self, prod: dict, actualizar: bool = True):
+        self.producto_traslado_sel = prod
+        self.input_buscar_prod_traslado.value = f"{prod['nombre']} ({prod['presentacion']})"
+        desglose = self.mapa_stock_sedes.get(int(prod["id"]), {})
+        resumen_sedes = " | ".join(
+            f"{a['nombre']}: {a['stock']} uds"
+            for a in desglose.get("lista_almacenes", [])[:3]
+        )
+        if not resumen_sedes:
+            resumen_sedes = f"Stock Total: {prod.get('stock_total', 0)} uds"
+
+        self.lbl_prod_traslado_sel.value = (
+            f"✅ Seleccionado: {prod['nombre']} ({prod['presentacion']}) — {resumen_sedes}"
+        )
+        self.lbl_prod_traslado_sel.color = "#047857"
+        self.contenedor_resultados_traslado.visible = False
+        if actualizar:
+            self.page.update()
+
+    def agregar_item_carrito_traslado(self, e=None, actualizar_ui: bool = True):
+        if not self.producto_traslado_sel:
+            if actualizar_ui:
+                self.mostrar_mensaje("⚠️ Primero busca y selecciona un producto.", ft.colors.RED)
+            return
+
+        cant_str = (self.input_cantidad_traslado.value or "").strip()
+        if not cant_str.isdigit() or int(cant_str) <= 0:
+            if actualizar_ui:
+                self.mostrar_mensaje("⚠️ Ingresa una cantidad válida mayor a 0.", ft.colors.RED)
+            return
+
+        cant_agregar = int(cant_str)
+        id_prod = int(self.producto_traslado_sel["id"])
+        id_origen = int(self.dropdown_origen_traslado.value) if (self.dropdown_origen_traslado.value and str(self.dropdown_origen_traslado.value).isdigit()) else self.id_almacen_principal
+
+        desglose = self.mapa_stock_sedes.get(id_prod, {})
+        por_almacen = desglose.get("por_almacen", {})
+        if id_origen in por_almacen:
+            disp_origen = int(por_almacen[id_origen]["stock"])
+            nom_origen = por_almacen[id_origen]["nombre"]
+        else:
+            disp_origen = int(self.producto_traslado_sel.get("stock_total", 0))
+            nom_origen = "Almacén Origen"
+
+        existente = next((it for it in self.carrito_traslado if it["id_producto"] == id_prod), None)
+        nueva_cant_total = (existente["cantidad"] + cant_agregar) if existente else cant_agregar
+
+        if nueva_cant_total > disp_origen:
+            if actualizar_ui:
+                self.mostrar_mensaje(
+                    f"⛔ Stock insuficiente en {nom_origen}. Disponible: {disp_origen} uds, intentando agregar: {nueva_cant_total} uds.",
+                    ft.colors.RED
+                )
+            return
+
+        if existente:
+            existente["cantidad"] = nueva_cant_total
+            existente["disp_origen"] = disp_origen
+        else:
+            self.carrito_traslado.append({
+                "id_producto": id_prod,
+                "nombre": self.producto_traslado_sel["nombre"],
+                "presentacion": self.producto_traslado_sel["presentacion"],
+                "cantidad": cant_agregar,
+                "disp_origen": disp_origen
+            })
+
+        self.producto_traslado_sel = None
+        self.input_buscar_prod_traslado.value = ""
+        self.input_cantidad_traslado.value = "1"
+        self.lbl_prod_traslado_sel.value = "Producto añadido al lote. Puedes seguir buscando más productos."
+        self.lbl_prod_traslado_sel.color = "#2563EB"
+        self._renderizar_carrito_traslado()
+
+        if actualizar_ui:
+            self.page.update()
+
+    def quitar_item_carrito_traslado(self, id_prod: int):
+        self.carrito_traslado = [it for it in self.carrito_traslado if it["id_producto"] != id_prod]
+        self._renderizar_carrito_traslado()
+        self.page.update()
+
+    def limpiar_carrito_traslado(self, e=None):
+        self.carrito_traslado = []
+        self._renderizar_carrito_traslado()
+        self.page.update()
+
+    def cambiar_cant_item_carrito(self, id_prod: int, nueva_val: str):
+        if not nueva_val or not nueva_val.strip().isdigit():
+            return
+        cant_n = int(nueva_val.strip())
+        if cant_n <= 0:
+            return
+        for it in self.carrito_traslado:
+            if it["id_producto"] == id_prod:
+                if cant_n <= it["disp_origen"]:
+                    it["cantidad"] = cant_n
+                else:
+                    self.mostrar_mensaje(f"⚠️ Máximo disponible en origen: {it['disp_origen']} uds.", ft.colors.ORANGE_800)
+                break
+        self._renderizar_carrito_traslado()
+        self.page.update()
+
+    def _renderizar_carrito_traslado(self):
+        filas_c = []
+        total_uds = 0
+        for idx, it in enumerate(self.carrito_traslado, start=1):
+            total_uds += int(it["cantidad"])
+            id_p = it["id_producto"]
+
+            inp_c = ft.TextField(
+                value=str(it["cantidad"]),
+                width=65,
+                height=32,
+                text_size=12,
+                dense=True,
+                keyboard_type=ft.KeyboardType.NUMBER,
+                input_filter=ft.NumbersOnlyInputFilter(),
+                text_align=ft.TextAlign.CENTER,
+                content_padding=ft.padding.symmetric(horizontal=4, vertical=4),
+                on_submit=lambda e, pid=id_p: self.cambiar_cant_item_carrito(pid, e.control.value),
+                on_blur=lambda e, pid=id_p: self.cambiar_cant_item_carrito(pid, e.control.value)
+            )
+
+            filas_c.append(
+                ft.DataRow(cells=[
+                    ft.DataCell(ft.Text(str(idx), size=12, weight=ft.FontWeight.BOLD)),
+                    ft.DataCell(ft.Text(f"{it['nombre']} ({it['presentacion']})", size=12, weight=ft.FontWeight.W_500)),
+                    ft.DataCell(ft.Text(f"{it['disp_origen']} uds", size=12, color="#475569")),
+                    ft.DataCell(inp_c),
+                    ft.DataCell(
+                        ft.IconButton(
+                            icon=ft.icons.DELETE_OUTLINE,
+                            icon_color=ft.colors.RED_600,
+                            icon_size=18,
+                            tooltip="Quitar de la lista",
+                            on_click=lambda e, pid=id_p: self.quitar_item_carrito_traslado(pid)
+                        )
+                    )
+                ])
+            )
+
+        self.tabla_carrito_traslado.rows = filas_c
+        self.lbl_resumen_carrito_traslado.value = (
+            f"📦 Productos en lista: {len(self.carrito_traslado)}  |  Total Unidades a Enviar: {total_uds} uds"
+        )
+
+    def enviar_traslado(self, e):
+        if not self.carrito_traslado:
+            if self.producto_traslado_sel:
+                self.agregar_item_carrito_traslado(None, actualizar_ui=False)
+            if not self.carrito_traslado:
+                self.mostrar_mensaje("⚠️ Agrega al menos un producto a la lista de traslado.", ft.colors.RED)
+                return
+
+        if not self.dropdown_origen_traslado.value or not self.dropdown_destino_traslado.value:
+            self.mostrar_mensaje("⚠️ Selecciona el almacén de origen y el almacén de destino.", ft.colors.RED)
+            return
+        if self.dropdown_origen_traslado.value == self.dropdown_destino_traslado.value:
+            self.mostrar_mensaje("⛔ El almacén de origen y destino no pueden ser el mismo.", ft.colors.RED)
+            return
+
+        id_origen = int(self.dropdown_origen_traslado.value)
+        id_destino = int(self.dropdown_destino_traslado.value)
+        dt_salida = ahora_local()
+        codigo_lote = f"TR-{dt_salida.strftime('%Y%m%d-%H%M%S')}"
+        obs_lote = (self.input_obs_traslado.value or "").strip()
+
+        self.btn_confirmar_envio_traslado.disabled = True
+        self.page.update()
+
+        try:
+            total_unidades_lote = 0
+            with obtener_cursor(commit=True) as cursor:
+                for item in self.carrito_traslado:
+                    id_prod = int(item["id_producto"])
+                    cantidad = int(item["cantidad"])
+                    total_unidades_lote += cantidad
+
+                    cursor.execute(
+                        "SELECT nombre, stock FROM productos WHERE id_producto = %s FOR UPDATE",
+                        (id_prod,)
+                    )
+                    prod_row = cursor.fetchone()
+                    if not prod_row:
+                        raise ValueError(f"El producto ID #{id_prod} no existe.")
+
+                    nom_prod, stock_actual = prod_row[0], int(prod_row[1] or 0)
+                    desglose = self.mapa_stock_sedes.get(id_prod, {})
+                    por_almacen = desglose.get("por_almacen", {})
+
+                    if id_origen in por_almacen:
+                        disp_origen = int(por_almacen[id_origen]["stock"])
+                        nombre_origen_val = por_almacen[id_origen]["nombre"]
+                    else:
+                        disp_origen = stock_actual
+                        nombre_origen_val = "Almacén de Origen"
+
+                    if disp_origen < cantidad or stock_actual < cantidad:
+                        raise ValueError(
+                            f"⛔ Stock insuficiente en {nombre_origen_val} para '{nom_prod}'. "
+                            f"Disponible: {disp_origen}, solicitado: {cantidad}."
+                        )
+
+                    cursor.execute(
+                        "UPDATE productos SET stock = stock - %s WHERE id_producto = %s",
+                        (cantidad, id_prod)
+                    )
+
+                    cursor.execute(
+                        """INSERT INTO traslados
+                           (codigo_lote, id_producto, id_almacen_origen, id_almacen_destino, cantidad, estado, observacion, fecha_salida, fecha_recepcion)
+                           VALUES (%s, %s, %s, %s, %s, 'EN TRANSITO', %s, %s, NULL)""",
+                        (codigo_lote, id_prod, id_origen, id_destino, cantidad, obs_lote, dt_salida)
+                    )
+
+                cursor.execute(
+                    """INSERT INTO traslados_cabecera
+                       (codigo_lote, id_almacen_origen, id_almacen_destino, total_items, total_unidades, estado, observaciones, fecha_salida)
+                       VALUES (%s, %s, %s, %s, %s, 'EN TRANSITO', %s, %s)""",
+                    (codigo_lote, id_origen, id_destino, len(self.carrito_traslado), total_unidades_lote, obs_lote, dt_salida)
+                )
+
+            cant_enviados = len(self.carrito_traslado)
+            self.carrito_traslado = []
+            self.input_obs_traslado.value = ""
+            self.dialogo_traslado.open = False
+            self._notificar_actualizacion_cache_pos()
+            self.cargar_datos_inventario(recargar_bd=True)
+            self.mostrar_mensaje(
+                f"🚚 Lote {codigo_lote} enviado: {cant_enviados} producto(s) ({total_unidades_lote} uds) en estado EN TRÁNSITO.",
+                ft.colors.BLUE_700,
+                actualizar=False
+            )
+        except ValueError as ve:
+            self.mostrar_mensaje(str(ve), ft.colors.RED, actualizar=False)
+        except Exception as ex:
+            print(f"Error enviando traslado masivo: {ex}")
+            self.mostrar_mensaje(f"❌ Error de base de datos: {ex}", ft.colors.RED, actualizar=False)
+        finally:
+            self.btn_confirmar_envio_traslado.disabled = False
+            self.page.update()
+
+    # ── RECEPCIÓN PARCIAL Y MANEJO DE EXCEPCIONES (MERMAS / EXTRAVIADOS) ──
+    def abrir_modal_recepcion_lote(self, datos_lote: dict):
+        if not self.tiene_permiso():
+            return
+
+        self.lote_recepcion_actual = datos_lote
+        self.controles_recepcion_lote = []
+
+        self.lbl_info_recepcion_lote.value = (
+            f"Lote: {datos_lote['codigo_lote']}  |  "
+            f"Origen: {datos_lote['origen_nombre']}  ➔  Destino: {datos_lote['destino_nombre']}  |  "
+            f"Salida: {datos_lote['fecha_salida']}"
+        )
+
+        filas_det = []
+        for idx, item in enumerate(datos_lote["items"], start=1):
+            dr_estado = ft.Dropdown(
+                options=[
+                    ft.dropdown.Option(key="RECIBIDO", text="✅ RECIBIDO (Sumar al Destino)"),
+                    ft.dropdown.Option(key="EXTRAVIADO", text="⚠️ EXTRAVIADO (Merma / Pérdida)"),
+                    ft.dropdown.Option(key="NO LLEGO", text="❌ NO LLEGÓ (Faltante)")
+                ],
+                value="RECIBIDO",
+                width=240,
+                height=38,
+                text_size=12,
+                dense=True
+            )
+            in_obs_item = ft.TextField(
+                hint_text="Observación / motivo si hubo merma...",
+                width=210,
+                height=36,
+                text_size=12,
+                dense=True
+            )
+
+            self.controles_recepcion_lote.append({
+                "id_traslado": int(item["id_traslado"]),
+                "id_producto": int(item["id_producto"]),
+                "nombre": item["nombre"],
+                "cantidad": int(item["cantidad"]),
+                "dropdown_estado": dr_estado,
+                "input_obs": in_obs_item
+            })
+
+            filas_det.append(
+                ft.DataRow(cells=[
+                    ft.DataCell(ft.Text(str(idx), size=12, weight=ft.FontWeight.BOLD)),
+                    ft.DataCell(ft.Text(f"{item['nombre']} ({item['presentacion']})", size=12, weight=ft.FontWeight.W_600)),
+                    ft.DataCell(ft.Text(f"{item['cantidad']} uds", size=13, weight=ft.FontWeight.BOLD, color="#1E3A8A")),
+                    ft.DataCell(dr_estado),
+                    ft.DataCell(in_obs_item)
+                ])
+            )
+
+        self.tabla_detalle_recepcion.rows = filas_det
+        self.dialogo_recepcion_lote.open = True
+        self.page.update()
+
+    def cerrar_modal_recepcion_lote(self, e=None):
+        self.dialogo_recepcion_lote.open = False
+        self.page.update()
+
+    def confirmar_recepcion_lote_bd(self, e):
+        if not self.tiene_permiso() or not self.lote_recepcion_actual:
+            return
+
+        self.btn_procesar_recepcion_lote.disabled = True
+        self.page.update()
+
+        dt_recepcion = ahora_local()
+        codigo_lote = self.lote_recepcion_actual["codigo_lote"]
+        recibidos_count = 0
+        unidades_sumadas = 0
+        excepciones_count = 0
+        unidades_merma = 0
+
+        try:
+            with obtener_cursor(commit=True) as cursor:
+                for ctrl in self.controles_recepcion_lote:
+                    id_t = int(ctrl["id_traslado"])
+                    estado_elegido = (ctrl["dropdown_estado"].value or "RECIBIDO").strip().upper()
+                    obs_linea = (ctrl["input_obs"].value or "").strip()
+
+                    cursor.execute(
+                        """SELECT id_producto, id_almacen_destino, cantidad
+                           FROM traslados
+                           WHERE id = %s AND estado = 'EN TRANSITO'
+                           FOR UPDATE""",
+                        (id_t,)
+                    )
+                    fila_t = cursor.fetchone()
+                    if not fila_t:
+                        continue
+
+                    id_prod, _, cant_enviada = int(fila_t[0]), int(fila_t[1]), int(fila_t[2])
+
+                    cursor.execute(
+                        """UPDATE traslados
+                           SET estado = %s,
+                               observacion = %s,
+                               fecha_recepcion = %s
+                           WHERE id = %s""",
+                        (estado_elegido, obs_linea, dt_recepcion, id_t)
+                    )
+
+                    if estado_elegido == "RECIBIDO":
+                        cursor.execute(
+                            "UPDATE productos SET stock = stock + %s WHERE id_producto = %s",
+                            (cant_enviada, id_prod)
+                        )
+                        recibidos_count += 1
+                        unidades_sumadas += cant_enviada
+                    else:
+                        excepciones_count += 1
+                        unidades_merma += cant_enviada
+
+                estado_cabecera = "RECIBIDO" if excepciones_count == 0 else "RECIBIDO CON MERMAS"
+                cursor.execute(
+                    """UPDATE traslados_cabecera
+                       SET estado = %s,
+                           fecha_recepcion = %s
+                       WHERE codigo_lote = %s""",
+                    (estado_cabecera, dt_recepcion, codigo_lote)
+                )
+
+            self.dialogo_recepcion_lote.open = False
+            self._notificar_actualizacion_cache_pos()
+            self.cargar_datos_inventario(recargar_bd=True)
+
+            if excepciones_count == 0:
+                self.mostrar_mensaje(
+                    f"✅ Lote {codigo_lote} recibido completo: +{unidades_sumadas} uds sumadas al destino.",
+                    ft.colors.GREEN_700,
+                    actualizar=False
+                )
+            else:
+                self.mostrar_mensaje(
+                    f"⚠️ Lote {codigo_lote} procesado: {recibidos_count} ítem(s) RECIBIDOS (+{unidades_sumadas} uds) y "
+                    f"{excepciones_count} con excepción/merma ({unidades_merma} uds NO sumadas).",
+                    ft.colors.ORANGE_800,
+                    actualizar=False
+                )
+        except Exception as ex:
+            print(f"Error procesando recepción de lote: {ex}")
+            self.mostrar_mensaje(f"❌ Error al procesar recepción: {ex}", ft.colors.RED, actualizar=False)
+        finally:
+            self.btn_procesar_recepcion_lote.disabled = False
+            self.page.update()
+
+    def alternar_panel_transito(self, e=None):
+        self.contenedor_seccion_transito.visible = not self.contenedor_seccion_transito.visible
+        self.page.update()
+
+    # --- KARDEX Y VISUALIZADOR (LECTURA DESDE MEMORIA + EMPAQUES DINÁMICOS) ---
+    def abrir_visualizador(self, id_prod):
+        prod = DataManager.productos_por_id.get(int(id_prod))
+        if not prod:
+            return
+
+        n = prod["nombre"]
+        pres = prod["presentacion"]
+        cat = prod["categoria"]
+        grupo_sur = prod["grupo_surtido"]
+        c_u_pen = prod["costo_uni_pen"]
+        c_u_usd = prod["costo_uni_usd"]
+        c_c_pen = prod["costo_caja_pen"]
+        c_c_usd = prod["costo_caja_usd"]
+        p_u_pen = prod["precio_uni_pen"]
+        p_u_usd = prod["precio_uni_usd"]
+        p_c_pen = prod["precio_caja_pen"]
+        p_c_usd = prod["precio_caja_usd"]
+        stock_act = prod["stock"]
+        cod_barras = prod["codigo_barras"]
+        empaques_extra = prod.get("empaques", [])
+
+        tiene_costo_pen = (c_u_pen > 0.0 or c_c_pen > 0.0)
+        tiene_costo_usd = (c_u_usd > 0.0 or c_c_usd > 0.0)
+        vis_pen = True if (tiene_costo_pen or not tiene_costo_usd) else False
+        vis_usd = True if (tiene_costo_usd or not tiene_costo_pen) else False
+        col_costo_md = 3 if (vis_pen and vis_usd) else 6
+
+        ro_c_u_pen = ft.TextField(label="C. Unid (S/)", value=f"{c_u_pen:.2f}", read_only=True, visible=vis_pen, col={"sm": 6, "md": col_costo_md}, **self.estilo_input)
+        ro_c_u_usd = ft.TextField(label="C. Unid ($)", value=f"{c_u_usd:.2f}", read_only=True, visible=vis_usd, col={"sm": 6, "md": col_costo_md}, **self.estilo_input)
+        ro_c_c_pen = ft.TextField(label="C. Caja (S/)", value=f"{c_c_pen:.2f}", read_only=True, visible=vis_pen, col={"sm": 6, "md": col_costo_md}, **self.estilo_input)
+        ro_c_c_usd = ft.TextField(label="C. Caja ($)", value=f"{c_c_usd:.2f}", read_only=True, visible=vis_usd, col={"sm": 6, "md": col_costo_md}, **self.estilo_input)
+
+        chips_empaques = []
+        for pe in empaques_extra:
+            chips_empaques.append(
+                ft.Container(
+                    padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                    bgcolor="#ECFDF5",
+                    border=ft.border.all(1, "#10B981"),
+                    border_radius=8,
+                    content=ft.Text(
+                        f"📦 {pe['nombre_empaque']} (x{pe['unidades_contenidas']} uds) — S/ {pe['precio_venta_soles']:.2f} | $ {pe['precio_venta_dolares']:.2f}",
+                        size=12,
+                        weight=ft.FontWeight.W_600,
+                        color="#065F46"
+                    )
+                )
+            )
+        if not chips_empaques:
+            chips_empaques.append(
+                ft.Text("Sin empaques personalizados adicionales.", size=12, italic=True, color="#64748B")
+            )
 
         dlg = ft.AlertDialog(
             title=ft.Text(f"Información: {n}", weight=ft.FontWeight.BOLD),
-            content=ft.Container(width=850, content=ft.Column([
-                ft.ResponsiveRow([ft.TextField(label="Código Barras", value=str(cod_barras), read_only=True, col={"sm": 12, "md": 4}), ft.TextField(label="Nombre", value=str(n), read_only=True, col={"sm": 12, "md": 5}), ft.TextField(label="Presentación", value=str(pres), read_only=True, col={"sm": 6, "md": 3})]),
-                ft.ResponsiveRow([ft.TextField(label="Stock Actual", value=str(stock_act), read_only=True, col={"sm": 6, "md": 4}), ft.TextField(label="Categoría", value=str(cat), read_only=True, col={"sm": 6, "md": 4}), ft.TextField(label="Grupo Surtido", value=str(grupo_sur), read_only=True, col={"sm": 6, "md": 4})]),
-                ft.Divider(), ft.Text("COSTOS DE COMPRA", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700),
-                ft.ResponsiveRow([text_ro("C. Unid (S/)", f"{c_u_pen:.2f}"), text_ro("C. Unid ($)", f"{c_u_usd:.2f}"), text_ro("C. Pck4 (S/)", f"{c_p4_pen:.2f}"), text_ro("C. Pck4 ($)", f"{c_p4_usd:.2f}"), text_ro("C. Six (S/)", f"{c_s_pen:.2f}"), text_ro("C. Six ($)", f"{c_s_usd:.2f}")]),
-                ft.ResponsiveRow([text_ro("C. Caja (S/)", f"{c_c_pen:.2f}"), text_ro("C. Caja ($)", f"{c_c_usd:.2f}"), text_ro("C. Pck15 (S/)", f"{c_p15_pen:.2f}"), text_ro("C. Pck15 ($)", f"{c_p15_usd:.2f}"), text_ro("C. Plan (S/)", f"{c_pl_pen:.2f}"), text_ro("C. Plan ($)", f"{c_pl_usd:.2f}")]),
-                ft.Divider(), ft.Text("PRECIOS DE VENTA", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700),
-                ft.ResponsiveRow([text_ro("P. Unid (S/)", f"{p_u_pen:.2f}"), text_ro("P. Unid ($)", f"{p_u_usd:.2f}"), text_ro("P. Pck4 (S/)", f"{p_p4_pen:.2f}"), text_ro("P. Pck4 ($)", f"{p_p4_usd:.2f}"), text_ro("P. Six (S/)", f"{p_s_pen:.2f}"), text_ro("P. Six ($)", f"{p_s_usd:.2f}")]),
-                ft.ResponsiveRow([text_ro("P. Caja (S/)", f"{p_c_pen:.2f}"), text_ro("P. Caja ($)", f"{p_c_usd:.2f}"), text_ro("P. Pck15 (S/)", f"{p_p15_pen:.2f}"), text_ro("P. Pck15 ($)", f"{p_p15_usd:.2f}"), text_ro("P. Plan (S/)", f"{p_pl_pen:.2f}"), text_ro("P. Plan ($)", f"{p_pl_usd:.2f}")]),
+            content=ft.Container(width=820, content=ft.Column([
+                ft.ResponsiveRow([
+                    ft.TextField(label="Código Barras", value=str(cod_barras), read_only=True, col={"sm": 12, "md": 4}, **self.estilo_input),
+                    ft.TextField(label="Nombre", value=str(n), read_only=True, col={"sm": 12, "md": 5}, **self.estilo_input),
+                    ft.TextField(label="Presentación", value=str(pres), read_only=True, col={"sm": 6, "md": 3}, **self.estilo_input)
+                ]),
+                ft.ResponsiveRow([
+                    ft.TextField(label="Stock Total Actual", value=str(stock_act), read_only=True, col={"sm": 6, "md": 4}, **self.estilo_input),
+                    ft.TextField(label="Categoría", value=str(cat), read_only=True, col={"sm": 6, "md": 4}, **self.estilo_input),
+                    ft.TextField(label="Grupo Surtido", value=str(grupo_sur), read_only=True, col={"sm": 6, "md": 4}, **self.estilo_input)
+                ]),
+                ft.Divider(),
+                ft.Text("COSTOS DE COMPRA", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700),
+                ft.ResponsiveRow([ro_c_u_pen, ro_c_u_usd, ro_c_c_pen, ro_c_c_usd]),
+                ft.Divider(),
+                ft.Text("PRECIOS DE VENTA (UNIDAD Y EMPAQUE)", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700),
+                ft.ResponsiveRow([
+                    ft.TextField(label="P. Unidad (S/)", value=f"{p_u_pen:.2f}", read_only=True, col={"sm": 6, "md": 3}, **self.estilo_input),
+                    ft.TextField(label="P. Unidad ($)", value=f"{p_u_usd:.2f}", read_only=True, col={"sm": 6, "md": 3}, **self.estilo_input),
+                    ft.TextField(label="P. Empaque (S/)", value=f"{p_c_pen:.2f}", read_only=True, col={"sm": 6, "md": 3}, **self.estilo_input),
+                    ft.TextField(label="P. Empaque ($)", value=f"{p_c_usd:.2f}", read_only=True, col={"sm": 6, "md": 3}, **self.estilo_input),
+                ]),
+                ft.Container(
+                    padding=10,
+                    bgcolor="#F8FAFC",
+                    border=ft.border.all(1, "#CBD5E1"),
+                    border_radius=8,
+                    content=ft.Column([
+                        ft.Text("Empaques Adicionales Registrados:", size=12, weight=ft.FontWeight.BOLD, color="#334155"),
+                        ft.Row(chips_empaques, wrap=True, spacing=8)
+                    ], spacing=6, tight=True)
+                )
             ], scroll=ft.ScrollMode.AUTO, tight=True)),
             actions=[ft.ElevatedButton("Cerrar", bgcolor=ft.colors.BLACK, color=ft.colors.WHITE, on_click=lambda e: self.page.close(dlg))]
         )
@@ -143,6 +1540,14 @@ class InventarioView(ft.Container):
 
     def abrir_kardex(self, id_prod, nombre_prod):
         try:
+            prod_mem = DataManager.productos_por_id.get(int(id_prod), {})
+            mapa_unids_emp = {"Unidad": 1, "Empaque": 1}
+            for pe in prod_mem.get("empaques", []):
+                nom_pe = pe["nombre_empaque"]
+                unids_pe = max(1, int(pe["unidades_contenidas"]))
+                mapa_unids_emp[nom_pe] = unids_pe
+                mapa_unids_emp[f"{nom_pe} (x{unids_pe})"] = unids_pe
+
             with obtener_cursor() as cursor:
                 cursor.execute("SELECT stock, presentacion FROM productos WHERE id_producto = %s", (id_prod,))
                 p_info = cursor.fetchone()
@@ -151,26 +1556,75 @@ class InventarioView(ft.Container):
                 cursor.execute("SELECT v.fecha_emision, v.hora_emision, v.codigo_ticket, d.cantidad, d.tipo_empaque, v.cliente_nombre FROM detalles_venta d JOIN ventas v ON d.id_venta = v.id_venta WHERE d.id_producto = %s AND v.estado != 'Anulada' ORDER BY v.fecha_emision DESC, v.hora_emision DESC LIMIT 50", (id_prod,))
                 ventas = cursor.fetchall()
 
-            mult_map = {"Unidad": 1, "Pack-4": 4, "Six-pack": 6, "Caja": 12, "Pack-15": 15, "Plancha": 24, "Mix Six": 1, "Mix Caj": 1, "Mix Pla": 1}
-            movs = [{"fecha": str(i[0])[:16], "tipo": "INGRESO", "doc": "Ingreso", "cantidad": int(i[1]), "signo": "+", "color": ft.colors.GREEN_700, "icono": ft.icons.ARROW_DOWNWARD, "detalle": i[3] or ""} for i in ingresos]
-            movs += [{"fecha": f"{v[0]} {str(v[1])[:5]}", "tipo": "VENTA", "doc": f"Ticket {v[2]}", "cantidad": mult_map.get(v[4],1)*int(v[3]), "signo": "-", "color": ft.colors.RED_700, "icono": ft.icons.ARROW_UPWARD, "detalle": f"Cliente: {v[5] or 'VARIOS'} ({v[3]} {v[4]})"} for v in ventas]
+            movs = [
+                {
+                    "fecha": str(i[0])[:16],
+                    "tipo": "INGRESO",
+                    "doc": "Ingreso",
+                    "cantidad": int(i[1]),
+                    "signo": "+",
+                    "color": ft.colors.GREEN_700,
+                    "icono": ft.icons.ARROW_DOWNWARD,
+                    "detalle": i[3] or ""
+                }
+                for i in ingresos
+            ]
+            for v in ventas:
+                emp_str = str(v[4] or "Unidad")
+                factor = mapa_unids_emp.get(emp_str, 1)
+                if factor == 1 and "(x" in emp_str and emp_str.endswith(")"):
+                    try:
+                        factor = int(emp_str.split("(x")[-1].rstrip(")"))
+                    except ValueError:
+                        factor = 1
+                movs.append({
+                    "fecha": f"{v[0]} {str(v[1])[:5]}",
+                    "tipo": "VENTA",
+                    "doc": f"Ticket {v[2]}",
+                    "cantidad": factor * int(v[3]),
+                    "signo": "-",
+                    "color": ft.colors.RED_700,
+                    "icono": ft.icons.ARROW_UPWARD,
+                    "detalle": f"Cliente: {v[5] or 'VARIOS'} ({v[3]} {emp_str})"
+                })
             movs.sort(key=lambda m: m["fecha"], reverse=True)
 
-            filas_kardex = [ft.DataRow(cells=[ft.DataCell(ft.Text(m["fecha"])), ft.DataCell(ft.Row([ft.Icon(m["icono"], color=m["color"], size=16), ft.Text(m["tipo"], color=m["color"], weight=ft.FontWeight.BOLD)])), ft.DataCell(ft.Text(m["doc"])), ft.DataCell(ft.Text(f"{m['signo']}{m['cantidad']} uds", color=m["color"], weight=ft.FontWeight.BOLD)), ft.DataCell(ft.Text(m["detalle"]))]) for m in movs[:60]]
-            
+            filas_kardex = [
+                ft.DataRow(cells=[
+                    ft.DataCell(ft.Text(m["fecha"])),
+                    ft.DataCell(ft.Row([ft.Icon(m["icono"], color=m["color"], size=16), ft.Text(m["tipo"], color=m["color"], weight=ft.FontWeight.BOLD)])),
+                    ft.DataCell(ft.Text(m["doc"])),
+                    ft.DataCell(ft.Text(f"{m['signo']}{m['cantidad']} uds", color=m["color"], weight=ft.FontWeight.BOLD)),
+                    ft.DataCell(ft.Text(m["detalle"]))
+                ])
+                for m in movs[:60]
+            ]
+
             dlg = ft.AlertDialog(
                 title=ft.Row([ft.Icon(ft.icons.HISTORY_EDU, color=ft.colors.INDIGO_700), ft.Text(f"Kardex: {nombre_prod}", weight=ft.FontWeight.BOLD)]),
                 content=ft.Container(width=850, content=ft.Column([
-                    ft.Text(f"Stock Actual: {p_info[0] if p_info else 0} uds", weight=ft.FontWeight.BOLD, color=ft.colors.BLUE_900), ft.Divider(),
-                    ft.Column([ft.DataTable(columns=[ft.DataColumn(ft.Text("Fecha/Hora")), ft.DataColumn(ft.Text("Tipo")), ft.DataColumn(ft.Text("Documento")), ft.DataColumn(ft.Text("Cant.")), ft.DataColumn(ft.Text("Detalle"))], rows=filas_kardex)], scroll=ft.ScrollMode.AUTO, height=400)
+                    ft.Text(f"Stock Total Actual: {p_info[0] if p_info else 0} uds", weight=ft.FontWeight.BOLD, color=ft.colors.BLUE_900),
+                    ft.Divider(),
+                    ft.Column([
+                        ft.DataTable(
+                            columns=[
+                                ft.DataColumn(ft.Text("Fecha/Hora")),
+                                ft.DataColumn(ft.Text("Tipo")),
+                                ft.DataColumn(ft.Text("Documento")),
+                                ft.DataColumn(ft.Text("Cant.")),
+                                ft.DataColumn(ft.Text("Detalle"))
+                            ],
+                            rows=filas_kardex
+                        )
+                    ], scroll=ft.ScrollMode.AUTO, height=400)
                 ], tight=True)),
                 actions=[ft.ElevatedButton("Cerrar", bgcolor=ft.colors.BLACK, color=ft.colors.WHITE, on_click=lambda e: self.page.close(dlg))]
             )
             self.page.open(dlg)
-        except Exception as ex: print(ex)
+        except Exception as ex:
+            print(ex)
 
     def reordenar_producto(self, id_producto, nueva_posicion):
-        """Desplaza las posiciones de la columna orden de forma transaccional."""
         if nueva_posicion < 1:
             return
         with obtener_cursor(commit=True) as cursor:
@@ -183,143 +1637,405 @@ class InventarioView(ft.Container):
                 return
 
             if nueva_posicion < pos_actual:
-                # Mover hacia arriba (ej. 60 a 6): ítems entre [nueva_pos .. pos_actual-1] suman +1
                 cursor.execute("""
-                    UPDATE productos 
-                    SET orden = orden + 1 
+                    UPDATE productos
+                    SET orden = orden + 1
                     WHERE orden >= %s AND orden < %s AND id_producto != %s
                 """, (nueva_posicion, pos_actual, id_producto))
             else:
-                # Mover hacia abajo (ej. 6 a 60): ítems entre [pos_actual+1 .. nueva_pos] restan -1
                 cursor.execute("""
-                    UPDATE productos 
-                    SET orden = orden - 1 
+                    UPDATE productos
+                    SET orden = orden - 1
                     WHERE orden > %s AND orden <= %s AND id_producto != %s
                 """, (pos_actual, nueva_posicion, id_producto))
 
             cursor.execute("UPDATE productos SET orden = %s WHERE id_producto = %s", (nueva_posicion, id_producto))
 
-    # --- EDICIÓN Y ELIMINACIÓN ---
+    # --- EDICIÓN Y ELIMINACIÓN (CON PANEL COMPACTO DE EMPAQUES ADICIONALES) ---
     def abrir_edicion(self, id_prod):
-        try:
-            with obtener_cursor() as cursor:
-                cursor.execute("""
-                    SELECT nombre, presentacion, categoria, grupo_surtido, 
-                           costo_uni_pen, costo_uni_usd, costo_pack4_pen, costo_pack4_usd, costo_six_pen, costo_six_usd, costo_caja_pen, costo_caja_usd, costo_pack15_pen, costo_pack15_usd, costo_plancha_pen, costo_plancha_usd, 
-                           precio_uni_pen, precio_uni_usd, precio_pack4_pen, precio_pack4_usd, precio_six_pen, precio_six_usd, precio_caja_pen, precio_caja_usd, precio_pack15_pen, precio_pack15_usd, precio_plancha_pen, precio_plancha_usd, 
-                           COALESCE(codigo_barras, ''), COALESCE(codigo_producto, ''), COALESCE(orden, 0) 
-                    FROM productos WHERE id_producto = %s
-                """, (id_prod,))
-                datos = cursor.fetchone()
-            if not datos: return
-            n, pres, cat, grupo, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, cb, sku, ord_val = datos
-        except Exception: return
+        prod = DataManager.productos_por_id.get(int(id_prod))
+        if not prod:
+            DataManager.recargar_productos()
+            prod = DataManager.productos_por_id.get(int(id_prod))
+            if not prod:
+                return
 
-        in_sku = ft.TextField(label="Código Producto (SKU)", value=sku, col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True)
-        in_cb = ft.TextField(label="Código de Barras", value=cb, col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True)
-        in_orden = ft.TextField(label="Posición (Orden)", value=str(ord_val), col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True)
-        in_n = ft.TextField(label="Nombre", value=n, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        in_p = ft.TextField(label="Presentación", value=pres, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        dr_c = ft.Dropdown(label="Categoría", options=[ft.dropdown.Option(c) for c in self.opciones_cat], value=cat if cat else "LICOR", col={"sm": 6, "md": 6}, height=42, text_size=13, dense=True)
-        in_g = ft.TextField(label="Grupo Surtido", value=grupo if grupo else "", col={"sm": 6, "md": 6}, height=42, text_size=13, dense=True)
-        
-        # Helper variables for inputs
-        ic = [ft.TextField(label=lbl, value=f"{val:.2f}", col={"sm": 4, "md": 2}, height=42, text_size=13, dense=True) for lbl, val in zip(["C. Unid (S/)", "C. Unid ($)", "C. Pck4 (S/)", "C. Pck4 ($)", "C. Six (S/)", "C. Six ($)", "C. Caja (S/)", "C. Caja ($)", "C. Pck15 (S/)", "C. Pck15 ($)", "C. Plan (S/)", "C. Plan ($)"], [c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12])]
-        ip = [ft.TextField(label=lbl, value=f"{val:.2f}", col={"sm": 4, "md": 2}, height=42, text_size=13, dense=True) for lbl, val in zip(["P. Unid (S/)", "P. Unid ($)", "P. Pck4 (S/)", "P. Pck4 ($)", "P. Six (S/)", "P. Six ($)", "P. Caja (S/)", "P. Caja ($)", "P. Pck15 (S/)", "P. Pck15 ($)", "P. Plan (S/)", "P. Plan ($)"], [p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12])]
+        n = prod["nombre"]
+        pres = prod["presentacion"]
+        cat = prod["categoria"]
+        grupo = prod["grupo_surtido"]
+        c_u_pen = prod["costo_uni_pen"]
+        c_u_usd = prod["costo_uni_usd"]
+        c_c_pen = prod["costo_caja_pen"]
+        c_c_usd = prod["costo_caja_usd"]
+        p_u_pen = prod["precio_uni_pen"]
+        p_u_usd = prod["precio_uni_usd"]
+        p_emp_pen = prod["precio_caja_pen"]
+        p_emp_usd = prod["precio_caja_usd"]
+        cb = prod["codigo_barras"]
+        sku = prod["codigo_producto"]
+        ord_val = prod["orden"]
+
+        cat_actual = str(cat).strip().upper() if cat else "LICOR"
+        if cat_actual and cat_actual not in self.opciones_cat:
+            self.opciones_cat.append(cat_actual)
+
+        in_sku = ft.TextField(label="Código Producto (SKU)", value=sku, col={"sm": 12, "md": 4}, **self.estilo_input)
+        in_cb = ft.TextField(label="Código de Barras", value=cb, col={"sm": 12, "md": 4}, **self.estilo_input)
+        in_orden = ft.TextField(label="Posición (Orden)", value=str(ord_val), col={"sm": 12, "md": 4}, **self.estilo_input)
+        in_n = ft.TextField(label="Nombre", value=n, col={"sm": 12, "md": 6}, **self.estilo_input)
+        in_p = ft.TextField(label="Presentación", value=pres, col={"sm": 12, "md": 6}, **self.estilo_input)
+
+        dr_c = ft.Dropdown(
+            label="Categoría",
+            options=[ft.dropdown.Option(c) for c in self.opciones_cat],
+            value=cat_actual,
+            expand=True,
+            **self.estilo_input
+        )
+        in_nueva_cat_ed = ft.TextField(
+            label="Nueva Categoría",
+            hint_text="Ej: ESPUMANTE",
+            expand=True,
+            **self.estilo_input
+        )
+        fila_nueva_cat_ed = ft.Container(
+            visible=False,
+            padding=ft.padding.only(top=4),
+            content=ft.Row([
+                in_nueva_cat_ed,
+                ft.ElevatedButton(
+                    "Añadir",
+                    icon=ft.icons.CHECK,
+                    bgcolor="#2563EB",
+                    color=ft.colors.WHITE,
+                    height=38,
+                    on_click=lambda _: self.agregar_categoria_bd(in_nueva_cat_ed.value, dr_c, in_nueva_cat_ed, fila_nueva_cat_ed)
+                )
+            ], spacing=6)
+        )
+        in_nueva_cat_ed.on_submit = lambda _: self.agregar_categoria_bd(in_nueva_cat_ed.value, dr_c, in_nueva_cat_ed, fila_nueva_cat_ed)
+
+        def toggle_nueva_cat_ed(e):
+            fila_nueva_cat_ed.visible = not fila_nueva_cat_ed.visible
+            self.page.update()
+
+        bloque_cat_ed = ft.Column([
+            ft.Row([
+                dr_c,
+                ft.IconButton(
+                    icon=ft.icons.ADD_CIRCLE_OUTLINE,
+                    icon_color="#2563EB",
+                    tooltip="Agregar nueva categoría a la BD",
+                    on_click=toggle_nueva_cat_ed
+                ),
+                ft.IconButton(
+                    icon=ft.icons.DELETE_OUTLINE,
+                    icon_color=ft.colors.RED_600,
+                    tooltip="Eliminar categoría seleccionada de la BD",
+                    on_click=lambda _: self.eliminar_categoria_bd(dr_c)
+                )
+            ], spacing=4),
+            fila_nueva_cat_ed
+        ], spacing=2, col={"sm": 12, "md": 6}, tight=True)
+
+        grupos_existentes_ed = DataManager.obtener_grupos_surtido()
+        grupo_norm_ed = (grupo or "").strip().upper()
+        if grupo_norm_ed and grupo_norm_ed not in grupos_existentes_ed:
+            grupos_existentes_ed.append(grupo_norm_ed)
+            grupos_existentes_ed.sort()
+
+        in_g = ft.TextField(
+            label="Grupo Surtido (Escribir o elegir)",
+            value=grupo_norm_ed,
+            hint_text="Ej: FOUR LOKO, MIKES...",
+            expand=True,
+            **self.estilo_input
+        )
+
+        def elegir_grupo_existente_ed(ev):
+            val_sel = (ev.control.value or "").strip()
+            in_g.value = "" if val_sel == "__NINGUNO__" else val_sel
+            self.page.update()
+
+        dd_grupos_ed = ft.Dropdown(
+            label="Grupos Existentes",
+            options=[ft.dropdown.Option(key="__NINGUNO__", text="-- Sin Grupo --")] + [
+                ft.dropdown.Option(key=g, text=g) for g in grupos_existentes_ed
+            ],
+            value=grupo_norm_ed if grupo_norm_ed else "__NINGUNO__",
+            width=175,
+            on_change=elegir_grupo_existente_ed,
+            **self.estilo_input
+        )
+
+        bloque_grupo_ed = ft.Row(
+            [in_g, dd_grupos_ed],
+            spacing=6,
+            col={"sm": 12, "md": 6}
+        )
+
+        # COSTOS DE COMPRA (4 campos base con visibilidad dinámica)
+        tiene_pen = (c_u_pen > 0.0 or c_c_pen > 0.0)
+        tiene_usd = (c_u_usd > 0.0 or c_c_usd > 0.0)
+        vis_pen = True if (tiene_pen or not tiene_usd) else False
+        vis_usd = True if (tiene_usd or not tiene_pen) else False
+        col_c_md = 3 if (vis_pen and vis_usd) else 6
+
+        ic_u_pen = ft.TextField(label="C. Unid (S/)", value=f"{c_u_pen:.2f}", visible=vis_pen, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
+        ic_u_usd = ft.TextField(label="C. Unid ($)", value=f"{c_u_usd:.2f}", visible=vis_usd, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
+        ic_c_pen = ft.TextField(label="C. Caja (S/)", value=f"{c_c_pen:.2f}", visible=vis_pen, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
+        ic_c_usd = ft.TextField(label="C. Caja ($)", value=f"{c_c_usd:.2f}", visible=vis_usd, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
+
+        # PRECIOS DE VENTA SIMPLIFICADOS: Únicamente Precio Unidad (S/ y $) y Precio Empaque (S/ y $)
+        ip_u_pen = ft.TextField(label="P. Unidad (S/)", value=f"{p_u_pen:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
+        ip_u_usd = ft.TextField(label="P. Unidad ($)", value=f"{p_u_usd:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
+        ip_emp_pen = ft.TextField(label="P. Empaque (S/)", value=f"{p_emp_pen:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
+        ip_emp_usd = ft.TextField(label="P. Empaque ($)", value=f"{p_emp_usd:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
+
+        # PANEL COMPACTO DE EMPAQUES PERSONALIZADOS (al costado de los campos de Precio Base)
+        lista_empaques_ed_ui = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=105)
+        in_emp_nom_ed = ft.TextField(label="Nombre Empaque", hint_text="Ej: Six Pack", col={"sm": 12, "md": 4}, **self.estilo_input)
+        in_emp_uni_ed = ft.TextField(label="Unids.", value="6", keyboard_type=ft.KeyboardType.NUMBER, input_filter=ft.NumbersOnlyInputFilter(), col={"sm": 4, "md": 2}, **self.estilo_input)
+        in_emp_pen_ed = ft.TextField(label="Precio S/", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 4, "md": 2}, **self.estilo_input)
+        in_emp_usd_ed = ft.TextField(label="Precio $", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 4, "md": 2}, **self.estilo_input)
+
+        def renderizar_empaques_ed():
+            lista_empaques_ed_ui.controls.clear()
+            prod_actual = DataManager.productos_por_id.get(int(id_prod), {})
+            empaques_act = prod_actual.get("empaques", [])
+            if not empaques_act:
+                lista_empaques_ed_ui.controls.append(
+                    ft.Text("Sin empaques adicionales registrados.", size=11, italic=True, color="#64748B")
+                )
+                return
+
+            for pe in empaques_act:
+                pe_id = pe["id"]
+                lista_empaques_ed_ui.controls.append(
+                    ft.Container(
+                        padding=ft.padding.symmetric(horizontal=8, vertical=4),
+                        bgcolor=ft.colors.WHITE,
+                        border=ft.border.all(1, "#CBD5E1"),
+                        border_radius=6,
+                        content=ft.Row([
+                            ft.Icon(ft.icons.INVENTORY_2_OUTLINED, size=15, color="#059669"),
+                            ft.Text(
+                                f"{pe['nombre_empaque']} (x{pe['unidades_contenidas']} uds)",
+                                size=12,
+                                weight=ft.FontWeight.BOLD,
+                                color="#0F172A",
+                                expand=True
+                            ),
+                            ft.Text(
+                                f"S/ {pe['precio_venta_soles']:.2f} | $ {pe['precio_venta_dolares']:.2f}",
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color="#059669"
+                            ),
+                            ft.IconButton(
+                                icon=ft.icons.DELETE_OUTLINE,
+                                icon_color=ft.colors.RED_600,
+                                icon_size=16,
+                                width=26,
+                                height=26,
+                                style=ft.ButtonStyle(padding=0),
+                                tooltip="Eliminar empaque",
+                                on_click=lambda ev, eid=pe_id: eliminar_empaque_ed_bd(eid)
+                            )
+                        ], spacing=6)
+                    )
+                )
+
+        def agregar_empaque_ed_bd(ev):
+            nom_e = (in_emp_nom_ed.value or "").strip()
+            uni_str = (in_emp_uni_ed.value or "").strip()
+            if not nom_e:
+                self.mostrar_mensaje("⚠️ Ingresa el nombre del empaque (ej. Six Pack, Plancha).", ft.colors.RED)
+                return
+            if not uni_str.isdigit() or int(uni_str) <= 0:
+                self.mostrar_mensaje("⚠️ Las unidades contenidas deben ser mayores a 0.", ft.colors.RED)
+                return
+            try:
+                p_s = float(str(in_emp_pen_ed.value or "0").replace(",", ".").strip() or 0.0)
+                p_d = float(str(in_emp_usd_ed.value or "0").replace(",", ".").strip() or 0.0)
+            except ValueError:
+                self.mostrar_mensaje("⚠️ Ingresa precios numéricos válidos.", ft.colors.RED)
+                return
+
+            try:
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute(
+                        """INSERT INTO producto_empaques
+                           (id_producto, nombre_empaque, unidades_contenidas, precio_venta_soles, precio_venta_dolares)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        (id_prod, nom_e, int(uni_str), p_s, p_d)
+                    )
+                in_emp_nom_ed.value = ""
+                in_emp_uni_ed.value = "6"
+                in_emp_pen_ed.value = "0.00"
+                in_emp_usd_ed.value = "0.00"
+                self._notificar_actualizacion_cache_pos()
+                renderizar_empaques_ed()
+                self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
+                self.mostrar_mensaje(f"✅ Empaque '{nom_e}' añadido.", ft.colors.GREEN)
+            except Exception as ex:
+                self.mostrar_mensaje(f"❌ Error al añadir empaque: {ex}", ft.colors.RED)
+
+        def eliminar_empaque_ed_bd(id_empaque: int):
+            try:
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute("DELETE FROM producto_empaques WHERE id = %s", (id_empaque,))
+                self._notificar_actualizacion_cache_pos()
+                renderizar_empaques_ed()
+                self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
+                self.mostrar_mensaje("🗑️ Empaque eliminado.", ft.colors.ORANGE_800)
+            except Exception as ex:
+                self.mostrar_mensaje(f"❌ Error al eliminar empaque: {ex}", ft.colors.RED)
+
+        renderizar_empaques_ed()
+
+        panel_precios_base_ed = ft.Container(
+            col={"sm": 12, "md": 5},
+            padding=12,
+            bgcolor="#F8FAFC",
+            border=ft.border.all(1, "#E2E8F0"),
+            border_radius=10,
+            content=ft.Column([
+                ft.Text("Precios Base (Unidad y Empaque)", size=12, weight=ft.FontWeight.BOLD, color="#0F172A"),
+                ft.ResponsiveRow([ip_u_pen, ip_u_usd]),
+                ft.ResponsiveRow([ip_emp_pen, ip_emp_usd])
+            ], spacing=8, tight=True)
+        )
+
+        panel_empaques_extra_ed = ft.Container(
+            col={"sm": 12, "md": 7},
+            padding=12,
+            bgcolor="#F0FDF4",
+            border=ft.border.all(1, "#BBF7D0"),
+            border_radius=10,
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(ft.icons.INVENTORY_ROUNDED, size=16, color="#059669"),
+                    ft.Text("Empaques Adicionales (Six Pack, Plancha, Caja...)", size=12, weight=ft.FontWeight.BOLD, color="#065F46")
+                ], spacing=6),
+                ft.ResponsiveRow([
+                    in_emp_nom_ed,
+                    in_emp_uni_ed,
+                    in_emp_pen_ed,
+                    in_emp_usd_ed,
+                    ft.ElevatedButton(
+                        "+",
+                        bgcolor="#059669",
+                        color=ft.colors.WHITE,
+                        height=42,
+                        tooltip="Añadir empaque",
+                        col={"sm": 12, "md": 2},
+                        on_click=agregar_empaque_ed_bd
+                    )
+                ], spacing=6),
+                lista_empaques_ed_ui
+            ], spacing=8, tight=True)
+        )
+
+        def _flt_ed(val_raw) -> float:
+            txt = str(val_raw or "").replace(",", ".").strip()
+            return float(txt) if txt else 0.0
 
         def guardar_edicion(e):
             try:
                 with obtener_cursor(commit=True) as cursor:
                     cursor.execute("""
-                        UPDATE productos SET nombre=%s, presentacion=%s, categoria=%s, grupo_surtido=%s, codigo_barras=%s, codigo_producto=%s,
-                        costo_uni_pen=%s, costo_uni_usd=%s, costo_pack4_pen=%s, costo_pack4_usd=%s, costo_six_pen=%s, costo_six_usd=%s, costo_caja_pen=%s, costo_caja_usd=%s, costo_pack15_pen=%s, costo_pack15_usd=%s, costo_plancha_pen=%s, costo_plancha_usd=%s,
-                        precio_uni_pen=%s, precio_uni_usd=%s, precio_pack4_pen=%s, precio_pack4_usd=%s, precio_six_pen=%s, precio_six_usd=%s, precio_caja_pen=%s, precio_caja_usd=%s, precio_pack15_pen=%s, precio_pack15_usd=%s, precio_plancha_pen=%s, precio_plancha_usd=%s
+                        UPDATE productos
+                        SET nombre=%s, presentacion=%s, categoria=%s, grupo_surtido=%s,
+                            codigo_barras=%s, codigo_producto=%s,
+                            costo_uni_pen=%s, costo_uni_usd=%s, costo_caja_pen=%s, costo_caja_usd=%s,
+                            precio_uni_pen=%s, precio_uni_usd=%s, precio_caja_pen=%s, precio_caja_usd=%s
                         WHERE id_producto = %s
-                    """, (in_n.value, in_p.value, dr_c.value, in_g.value.upper(), in_cb.value, in_sku.value.strip()) + tuple(float(x.value) for x in ic) + tuple(float(x.value) for x in ip) + (id_prod,))
-                
-                # Si el usuario modificó la posición numérica, ejecutar desplazamiento transaccional
+                    """, (
+                        in_n.value.strip(),
+                        in_p.value.strip(),
+                        dr_c.value,
+                        in_g.value.strip().upper(),
+                        in_cb.value.strip(),
+                        in_sku.value.strip(),
+                        _flt_ed(ic_u_pen.value),
+                        _flt_ed(ic_u_usd.value),
+                        _flt_ed(ic_c_pen.value),
+                        _flt_ed(ic_c_usd.value),
+                        _flt_ed(ip_u_pen.value),
+                        _flt_ed(ip_u_usd.value),
+                        _flt_ed(ip_emp_pen.value),
+                        _flt_ed(ip_emp_usd.value),
+                        id_prod
+                    ))
+
                 if in_orden.value and in_orden.value.strip().isdigit():
                     nuevo_ord = int(in_orden.value.strip())
                     if nuevo_ord != ord_val:
                         self.reordenar_producto(id_prod, nuevo_ord)
 
                 self.page.close(dlg)
-                self.cargar_datos_inventario()
-                self.page.open(ft.SnackBar(ft.Text("✅ Actualizado", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
-            except Exception as ex: self.page.open(ft.SnackBar(ft.Text(f"❌ Error: {ex}"), bgcolor=ft.colors.RED))
+                self._notificar_actualizacion_cache_pos()
+                self._calcular_stock_por_sede_memoria(consultar_bd=False)
+                self.filtrar_tabla_inventario_memoria(actualizar_ui=False, reiniciar_pagina=False)
+                self.mostrar_mensaje("✅ Producto actualizado", ft.colors.GREEN)
+            except Exception as ex:
+                self.mostrar_mensaje(f"❌ Error: {ex}", ft.colors.RED)
 
         dlg = ft.AlertDialog(
             title=ft.Text("Modificar Producto", weight=ft.FontWeight.BOLD),
-            content=ft.Container(width=850, content=ft.Column([
+            content=ft.Container(width=880, content=ft.Column([
                 ft.ResponsiveRow([in_sku, in_cb, in_orden]),
-                ft.ResponsiveRow([in_n, in_p]), 
-                ft.ResponsiveRow([dr_c, in_g]), 
+                ft.ResponsiveRow([in_n, in_p]),
+                ft.ResponsiveRow([bloque_cat_ed, bloque_grupo_ed]),
                 ft.Divider(),
-                ft.Text("COSTOS DE COMPRA", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700), ft.ResponsiveRow(ic[:6]), ft.ResponsiveRow(ic[6:]), ft.Divider(),
-                ft.Text("PRECIOS DE VENTA", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700), ft.ResponsiveRow(ip[:6]), ft.ResponsiveRow(ip[6:]),
+                ft.Text("COSTOS DE COMPRA", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700),
+                ft.ResponsiveRow([ic_u_pen, ic_u_usd, ic_c_pen, ic_c_usd]),
+                ft.Divider(),
+                ft.Text("PRECIOS DE VENTA", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700),
+                ft.ResponsiveRow([panel_precios_base_ed, panel_empaques_extra_ed])
             ], scroll=ft.ScrollMode.AUTO, tight=True)),
-            actions=[ft.TextButton("Cancelar", on_click=lambda e: self.page.close(dlg)), ft.ElevatedButton("Guardar", bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=guardar_edicion)]
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda e: self.page.close(dlg)),
+                ft.ElevatedButton("Guardar", bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=guardar_edicion)
+            ]
         )
         self.page.open(dlg)
 
     def confirmar_eliminacion(self, id_prod, nombre_prod):
         def borrar_bd(e):
             try:
-                with obtener_cursor(commit=True) as cursor: cursor.execute("DELETE FROM productos WHERE id_producto = %s", (id_prod,))
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute("DELETE FROM producto_empaques WHERE id_producto = %s", (id_prod,))
+                    cursor.execute("DELETE FROM productos WHERE id_producto = %s", (id_prod,))
                 self.page.close(dlg)
-                self.cargar_datos_inventario()
-                self.page.open(ft.SnackBar(ft.Text(f"🗑️ '{nombre_prod}' eliminado", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+                self._notificar_actualizacion_cache_pos()
+                self._calcular_stock_por_sede_memoria(consultar_bd=False)
+                self.filtrar_tabla_inventario_memoria(actualizar_ui=False, reiniciar_pagina=False)
+                self.mostrar_mensaje(f"🗑️ '{nombre_prod}' eliminado", ft.colors.RED)
             except Exception as err:
                 self.page.close(dlg)
-                self.page.open(ft.SnackBar(ft.Text(f"❌ Error DB: {err}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+                self.mostrar_mensaje(f"❌ Error DB: {err}", ft.colors.RED)
 
-        dlg = ft.AlertDialog(title=ft.Text("Confirmar Eliminación", color=ft.colors.RED, weight=ft.FontWeight.BOLD), content=ft.Text(f"¿Estás seguro de eliminar '{nombre_prod}'?"), actions=[ft.TextButton("Cancelar", on_click=lambda e: self.page.close(dlg)), ft.ElevatedButton("Eliminar", bgcolor=ft.colors.RED, color=ft.colors.WHITE, on_click=borrar_bd)])
+        dlg = ft.AlertDialog(
+            title=ft.Text("Confirmar Eliminación", color=ft.colors.RED, weight=ft.FontWeight.BOLD),
+            content=ft.Text(f"¿Estás seguro de eliminar '{nombre_prod}'?"),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda e: self.page.close(dlg)),
+                ft.ElevatedButton("Eliminar", bgcolor=ft.colors.RED, color=ft.colors.WHITE, on_click=borrar_bd)
+            ]
+        )
         self.page.open(dlg)
 
-    # --- NUEVO PRODUCTO ---
-    def guardar_producto_bd(self, e):
-        boton = e.control
-        boton.text, boton.disabled = "Guardando...", True; self.page.update()
-        if not self.input_nombre_prod.value.strip():
-            self.page.open(ft.SnackBar(ft.Text("El nombre es obligatorio"), bgcolor=ft.colors.RED))
-            boton.text, boton.disabled = "Guardar", False; self.page.update(); return
-        try:
-            st = int(self.input_stock_prod.value) if self.input_stock_prod.value.isdigit() else 0
-            with obtener_cursor(commit=True) as cursor:
-                cursor.execute("SELECT id_producto, stock FROM productos WHERE nombre=%s AND presentacion=%s", (self.input_nombre_prod.value, self.input_presentacion_prod.value))
-                existe = cursor.fetchone()
-                if existe:
-                    cursor.execute("UPDATE productos SET stock = stock + %s WHERE id_producto = %s", (st, existe[0]))
-                else:
-                    cursor.execute("SELECT COALESCE(MAX(orden), 0) + 1 FROM productos")
-                    siguiente_orden = cursor.fetchone()[0]
-                    cursor.execute("""
-                        INSERT INTO productos (nombre, presentacion, categoria, grupo_surtido, stock, codigo_barras, orden,
-                        costo_uni_pen, costo_uni_usd, costo_pack4_pen, costo_pack4_usd, costo_six_pen, costo_six_usd, costo_caja_pen, costo_caja_usd, costo_pack15_pen, costo_pack15_usd, costo_plancha_pen, costo_plancha_usd,
-                        precio_uni_pen, precio_uni_usd, precio_pack4_pen, precio_pack4_usd, precio_six_pen, precio_six_usd, precio_caja_pen, precio_caja_usd, precio_pack15_pen, precio_pack15_usd, precio_plancha_pen, precio_plancha_usd) 
-                        VALUES (%s,%s,%s,%s,%s,%s,%s, %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s, %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    """, (self.input_nombre_prod.value, self.input_presentacion_prod.value, self.dropdown_categoria.value, self.input_grupo_prod.value.upper(), st, self.input_codigo_barras_prod.value, siguiente_orden) + tuple(float(x.value) for x in self.ic_n) + tuple(float(x.value) for x in self.ip_n))
-            self.page.close(self.dialogo_producto)
-            self.cargar_datos_inventario()
-            self.page.open(ft.SnackBar(ft.Text("✅ Producto guardado"), bgcolor=ft.colors.GREEN))
-        except Exception as ex: self.page.open(ft.SnackBar(ft.Text(f"Error: {ex}"), bgcolor=ft.colors.RED))
-        boton.text, boton.disabled = "Guardar", False; self.page.update()
-
-    def abrir_dialogo_nuevo(self, e):
-        if self.tiene_permiso():
-            for f in [self.input_codigo_barras_prod, self.input_nombre_prod, self.input_presentacion_prod, self.input_grupo_prod]: f.value = ""
-            self.dropdown_categoria.value = None
-            self.input_stock_prod.value = "0"
-            for f in self.ic_n + self.ip_n: f.value = "0.00"
-            self.page.open(self.dialogo_producto)
-
-    # --- EXCEL ---
+    # --- EXCEL (SIN CAMPOS OBSOLETOS) ---
     def procesar_excel(self, e: ft.FilePickerResultEvent):
-        if not e.files or not self.tiene_permiso(): return
+        if not e.files or not self.tiene_permiso():
+            return
         try:
             df = pd.read_excel(e.files[0].path)
             df.columns = [str(c).strip().lower() for c in df.columns]
-            
+
             def to_float(val):
                 try:
                     v = float(val)
@@ -329,101 +2045,553 @@ class InventarioView(ft.Container):
 
             with obtener_cursor(commit=True) as cursor:
                 for _, fila in df.iterrows():
-                    nombre = str(fila.get('nombre', '')).strip()
-                    if not nombre or nombre.lower() == 'nan':
+                    nombre = str(fila.get("nombre", "")).strip()
+                    if not nombre or nombre.lower() == "nan":
                         continue
-                    pres = str(fila.get('presentacion', 'UNIDAD')).strip()
-                    if not pres or pres.lower() == 'nan':
-                        pres = 'UNIDAD'
-                    cat = str(fila.get('categoria', 'LICOR')).strip().upper()
-                    if not cat or cat.lower() == 'nan':
-                        cat = 'LICOR'
-                    grupo = str(fila.get('grupo_surtido', '')).strip().upper()
-                    if grupo.lower() == 'nan':
-                        grupo = ''
-                    cod_barras = str(fila.get('codigo_barras', '')).strip()
-                    if cod_barras.lower() == 'nan':
-                        cod_barras = ''
-                    
+                    pres = str(fila.get("presentacion", "UNIDAD")).strip()
+                    if not pres or pres.lower() == "nan":
+                        pres = "UNIDAD"
+                    cat = str(fila.get("categoria", "LICOR")).strip().upper()
+                    if not cat or cat.lower() == "nan":
+                        cat = "LICOR"
+                    grupo = str(fila.get("grupo_surtido", "")).strip().upper()
+                    if grupo.lower() == "nan":
+                        grupo = ""
+                    cod_barras = str(fila.get("codigo_barras", "")).strip()
+                    if cod_barras.lower() == "nan":
+                        cod_barras = ""
+
                     try:
-                        st = int(fila.get('stock', 0))
+                        st = int(fila.get("stock", 0))
                     except (ValueError, TypeError):
                         st = 0
-                    
-                    c_u_pen = to_float(fila.get('costo_uni_pen', 0))
-                    c_u_usd = to_float(fila.get('costo_uni_usd', 0))
-                    p_u_pen = to_float(fila.get('precio_uni_pen', 0))
-                    p_u_usd = to_float(fila.get('precio_uni_usd', 0))
-                    p_caja_pen = to_float(fila.get('precio_caja_pen', 0))
-                    p_six_pen = to_float(fila.get('precio_six_pen', 0))
-                    p_plan_pen = to_float(fila.get('precio_plancha_pen', 0))
+
+                    c_u_pen = to_float(fila.get("costo_uni_pen", 0))
+                    c_u_usd = to_float(fila.get("costo_uni_usd", 0))
+                    p_u_pen = to_float(fila.get("precio_uni_pen", 0))
+                    p_u_usd = to_float(fila.get("precio_uni_usd", 0))
+                    p_caja_pen = to_float(fila.get("precio_caja_pen", 0))
+                    p_caja_usd = to_float(fila.get("precio_caja_usd", 0))
 
                     cursor.execute("SELECT id_producto FROM productos WHERE nombre = %s AND presentacion = %s", (nombre, pres))
                     existente = cursor.fetchone()
                     if existente:
                         cursor.execute("""
                             UPDATE productos SET stock = %s, categoria = %s, grupo_surtido = %s,
-                                   costo_uni_pen = %s, costo_uni_usd = %s, precio_uni_pen = %s,
-                                   precio_uni_usd = %s, precio_caja_pen = %s, precio_six_pen = %s,
-                                   precio_plancha_pen = %s
+                                   costo_uni_pen = %s, costo_uni_usd = %s,
+                                   precio_uni_pen = %s, precio_uni_usd = %s,
+                                   precio_caja_pen = %s, precio_caja_usd = %s
                             WHERE id_producto = %s
-                        """, (st, cat, grupo, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_six_pen, p_plan_pen, existente[0]))
+                        """, (st, cat, grupo, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_caja_usd, existente[0]))
                     else:
                         cursor.execute("SELECT COALESCE(MAX(orden), 0) + 1 FROM productos")
                         siguiente_orden = cursor.fetchone()[0]
                         cursor.execute("""
                             INSERT INTO productos (nombre, presentacion, categoria, grupo_surtido, stock, codigo_barras, orden,
                                                    costo_uni_pen, costo_uni_usd, precio_uni_pen, precio_uni_usd,
-                                                   precio_caja_pen, precio_six_pen, precio_plancha_pen)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """, (nombre, pres, cat, grupo, st, cod_barras, siguiente_orden, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_six_pen, p_plan_pen))
+                                                   precio_caja_pen, precio_caja_usd)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """, (nombre, pres, cat, grupo, st, cod_barras, siguiente_orden, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_caja_usd))
 
-            self.cargar_datos_inventario()
-            self.page.open(ft.SnackBar(ft.Text("✅ Excel procesado e inventario actualizado.", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
+            self._notificar_actualizacion_cache_pos()
+            self.cargar_datos_inventario(recargar_bd=True)
+            self.mostrar_mensaje("✅ Excel procesado e inventario actualizado.", ft.colors.GREEN)
         except Exception as ex:
-            self.page.open(ft.SnackBar(ft.Text(f"❌ Error Excel: {ex}"), bgcolor=ft.colors.RED))
+            self.mostrar_mensaje(f"❌ Error Excel: {ex}", ft.colors.RED)
 
     def exportar_excel(self, e):
         try:
             with obtener_cursor() as cursor:
-                cursor.execute("SELECT id_producto, nombre, presentacion, categoria, grupo_surtido, stock, costo_uni_pen, costo_uni_usd, precio_uni_pen, precio_uni_usd, precio_six_pen, precio_caja_pen, precio_plancha_pen FROM productos ORDER BY id_producto ASC")
+                cursor.execute("""
+                    SELECT id_producto, nombre, presentacion, categoria, grupo_surtido, stock,
+                           costo_uni_pen, costo_uni_usd, costo_caja_pen, costo_caja_usd,
+                           precio_uni_pen, precio_uni_usd, precio_caja_pen, precio_caja_usd
+                    FROM productos
+                    ORDER BY id_producto ASC
+                """)
                 df = pd.DataFrame(cursor.fetchall(), columns=[col[0] for col in cursor.description])
             ruta = os.path.join("assets", "Inventario_LicorStore.xlsx")
             df.to_excel(ruta, index=False)
-            self.page.launch_url(f"/Inventario_LicorStore.xlsx", web_window_name="_blank")
-        except Exception as ex: self.page.open(ft.SnackBar(ft.Text(f"❌ Error: {ex}"), bgcolor=ft.colors.RED))
+            self.page.launch_url("/Inventario_LicorStore.xlsx", web_window_name="_blank")
+        except Exception as ex:
+            self.mostrar_mensaje(f"❌ Error: {ex}", ft.colors.RED)
 
     # --- UI PRINCIPAL ---
     def construir_interfaz(self):
-        # UI Tablas
-        self.tabla_inventario = ft.DataTable(columns=[ft.DataColumn(ft.Text(h, weight=ft.FontWeight.BOLD)) for h in ["Pos.", "Prod.", "Pres.", "Stock", "C. S/", "C. $", "P. Uni", "P. Caja", "Acc."]], rows=[])
-        self.filtro_cat_inv = ft.Dropdown(options=[ft.dropdown.Option(c) for c in ["TODAS", "SOLO STOCK BAJO (<= 10)"] + self.opciones_cat], value="TODAS", label="Categoría", col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True, on_change=lambda _: self.cargar_datos_inventario())
-        self.filtro_nom_inv = ft.TextField(label="Buscar producto por nombre...", prefix_icon=ft.icons.SEARCH, col={"sm": 12, "md": 8}, height=42, text_size=13, dense=True, on_change=lambda e: self.cargar_datos_inventario())
+        # 1. Tabla Principal con Anchos Fijos y Espaciado Amplio
+        self.lbl_header_stock = ft.Text("Stock Total", weight=ft.FontWeight.BOLD, size=13, color="#0F172A")
+
+        def col_header(texto_o_ctrl, ancho, alineacion=ft.alignment.center_left):
+            ctrl = ft.Text(texto_o_ctrl, weight=ft.FontWeight.BOLD, size=13, color="#0F172A") if isinstance(texto_o_ctrl, str) else texto_o_ctrl
+            return ft.DataColumn(
+                ft.Container(
+                    width=ancho,
+                    alignment=alineacion,
+                    padding=ft.padding.symmetric(horizontal=4),
+                    content=ctrl
+                )
+            )
+
+        self.tabla_inventario = ft.DataTable(
+            heading_row_color="#F8FAFC",
+            heading_row_height=46,
+            data_row_min_height=46,
+            data_row_max_height=58,
+            column_spacing=18,
+            horizontal_margin=14,
+            border=ft.border.all(1, "#E2E8F0"),
+            border_radius=10,
+            columns=[
+                col_header("Pos.", 62),
+                col_header("Producto", 230),
+                col_header("Presentación", 105),
+                col_header(self.lbl_header_stock, 120, ft.alignment.center),
+                col_header("Costo (S/)", 85, ft.alignment.center_right),
+                col_header("Costo ($)", 80, ft.alignment.center_right),
+                col_header("P. Unid (S/)", 85, ft.alignment.center_right),
+                col_header("P. Empaque (S/)", 95, ft.alignment.center_right),
+                col_header("Acciones", 215, ft.alignment.center),
+            ],
+            rows=[]
+        )
+
+        # 2. Selector Dinámico de Vistas por Almacén
+        self.fila_selector_almacenes = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=8)
+        self.contenedor_selector_almacenes = ft.Container(
+            padding=ft.padding.symmetric(horizontal=12, vertical=10),
+            bgcolor="#F1F5F9",
+            border_radius=10,
+            border=ft.border.all(1, "#E2E8F0"),
+            content=ft.Row([
+                ft.Row([
+                    ft.Icon(ft.icons.FILTER_ALT_OUTLINED, color="#334155", size=18),
+                    ft.Text("Vista por Almacén:", size=13, weight=ft.FontWeight.BOLD, color="#334155"),
+                ], spacing=6),
+                ft.Container(content=self.fila_selector_almacenes, expand=True)
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+        )
+
+        # Buscador Manual por texto en Memoria (0 consultas SQL en on_change)
+        self.filtro_cat_inv = ft.Dropdown(
+            options=[ft.dropdown.Option(c) for c in ["TODAS", "SOLO STOCK BAJO (<= 10)"] + self.opciones_cat],
+            value="TODAS",
+            label="Categoría",
+            col={"sm": 12, "md": 4},
+            on_change=self.filtrar_tabla_inventario_memoria,
+            **self.estilo_input
+        )
+        self.filtro_nom_inv = ft.TextField(
+            label="Buscador Manual de Productos en Memoria (Nombre, Código o SKU)...",
+            prefix_icon=ft.icons.SEARCH,
+            suffix=ft.IconButton(
+                ft.icons.CLEAR,
+                icon_size=16,
+                tooltip="Limpiar búsqueda",
+                on_click=self.limpiar_busqueda_inventario
+            ),
+            col={"sm": 12, "md": 8},
+            on_change=self.filtrar_tabla_inventario_memoria,
+            **self.estilo_input
+        )
         self.alerta_no_encontrado = ft.Text("❌ Producto no encontrado.", color=ft.colors.RED, visible=False)
 
-        # UI Nuevo Producto
-        self.input_codigo_barras_prod = ft.TextField(label="Código de Barras", col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True)
-        self.input_nombre_prod = ft.TextField(label="Nombre", col={"sm": 12, "md": 5}, height=42, text_size=13, dense=True)
-        self.input_presentacion_prod = ft.TextField(label="Presentación", col={"sm": 12, "md": 3}, height=42, text_size=13, dense=True)
-        self.dropdown_categoria = ft.Dropdown(label="Categoría", options=[ft.dropdown.Option(cat) for cat in self.opciones_cat], col={"sm": 6, "md": 4}, height=42, text_size=13, dense=True)
-        self.input_grupo_prod = ft.TextField(label="Grupo Surtido", col={"sm": 6, "md": 4}, height=42, text_size=13, dense=True)
-        self.input_stock_prod = ft.TextField(label="Stock", value="0", col={"sm": 12, "md": 4}, height=42, text_size=13, dense=True)
-        self.ic_n = [ft.TextField(label=lbl, value="0.00", col={"sm": 4, "md": 2}, height=42, text_size=13, dense=True) for lbl in ["C. Unid (S/)", "C. Unid ($)", "C. Pck4 (S/)", "C. Pck4 ($)", "C. Six (S/)", "C. Six ($)", "C. Caja (S/)", "C. Caja ($)", "C. Pck15 (S/)", "C. Pck15 ($)", "C. Plan (S/)", "C. Plan ($)"]]
-        self.ip_n = [ft.TextField(label=lbl, value="0.00", col={"sm": 4, "md": 2}, height=42, text_size=13, dense=True) for lbl in ["P. Unid (S/)", "P. Unid ($)", "P. Pck4 (S/)", "P. Pck4 ($)", "P. Six (S/)", "P. Six ($)", "P. Caja (S/)", "P. Caja ($)", "P. Pck15 (S/)", "P. Pck15 ($)", "P. Plan (S/)", "P. Plan ($)"]]
-        self.dialogo_producto = ft.AlertDialog(title=ft.Text("Nuevo Producto", weight=ft.FontWeight.BOLD), content=ft.Container(width=850, content=ft.Column([ft.ResponsiveRow([self.input_codigo_barras_prod, self.input_nombre_prod, self.input_presentacion_prod]), ft.ResponsiveRow([self.dropdown_categoria, self.input_grupo_prod, self.input_stock_prod]), ft.Divider(), ft.Text("COSTOS", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700), ft.ResponsiveRow(self.ic_n[:6]), ft.ResponsiveRow(self.ic_n[6:]), ft.Divider(), ft.Text("PRECIOS", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700), ft.ResponsiveRow(self.ip_n[:6]), ft.ResponsiveRow(self.ip_n[6:])], scroll=ft.ScrollMode.AUTO, tight=True)), actions=[ft.TextButton("Cancelar", on_click=lambda e: self.page.close(self.dialogo_producto)), ft.ElevatedButton("Guardar", bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=self.guardar_producto_bd)])
+        # 3. Modal / Vista Detalle de Desglose de Stock por Almacenes
+        self.lbl_titulo_desglose = ft.Text("", size=16, weight=ft.FontWeight.BOLD, color="#0F172A")
+        self.lbl_resumen_desglose = ft.Text("", size=13, weight=ft.FontWeight.W_600, color="#475569")
+        self.fila_tarjetas_desglose = ft.ResponsiveRow([], spacing=12, run_spacing=12)
 
-        # Contenedor Principal
+        self.dialogo_desglose_almacenes = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.icons.WAREHOUSE_ROUNDED, color="#0D9488", size=26),
+                ft.Text("Desglose de Stock por Almacén", weight=ft.FontWeight.BOLD)
+            ], spacing=8),
+            content=ft.Container(
+                width=680,
+                content=ft.Column([
+                    ft.Container(
+                        padding=ft.padding.symmetric(horizontal=12, vertical=8),
+                        bgcolor="#F8FAFC",
+                        border_radius=8,
+                        border=ft.border.all(1, "#E2E8F0"),
+                        content=ft.Row([
+                            ft.Icon(ft.icons.INVENTORY_2_OUTLINED, color="#2563EB", size=20),
+                            ft.Column([
+                                self.lbl_titulo_desglose,
+                                self.lbl_resumen_desglose
+                            ], spacing=2, expand=True)
+                        ], spacing=10)
+                    ),
+                    ft.Divider(height=8),
+                    self.fila_tarjetas_desglose
+                ], tight=True, spacing=10)
+            ),
+            actions=[
+                ft.TextButton("Cerrar", on_click=self.cerrar_desglose_almacenes),
+                ft.ElevatedButton(
+                    "Trasladar este Producto",
+                    icon=ft.icons.LOCAL_SHIPPING,
+                    bgcolor="#2563EB",
+                    color=ft.colors.WHITE,
+                    on_click=self.ir_a_traslado_desde_desglose
+                )
+            ]
+        )
+        if self.dialogo_desglose_almacenes not in self.page.overlay:
+            self.page.overlay.append(self.dialogo_desglose_almacenes)
+
+        # 4. Sección integrada: "Traslados en Tránsito" agrupados por Lote
+        self.badge_contador_transito = ft.Text("0 lote(s) en tránsito", size=12, weight=ft.FontWeight.BOLD, color="#64748B")
+        self.badge_contador_transito_container = ft.Container(
+            padding=ft.padding.symmetric(horizontal=10, vertical=4),
+            bgcolor="#F1F5F9",
+            border_radius=12,
+            content=self.badge_contador_transito
+        )
+
+        self.tabla_en_transito = ft.DataTable(
+            column_spacing=18,
+            heading_row_color="#F1F5F9",
+            border_radius=10,
+            border=ft.border.all(1, "#E2E8F0"),
+            columns=[
+                ft.DataColumn(ft.Text("Código Lote", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Contenido del Bloque", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Almacén Origen", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Almacén Destino", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Total Uds", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Fecha Salida", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Estado", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Acción (Recepción)", weight=ft.FontWeight.BOLD, color="#475569")),
+            ],
+            rows=[]
+        )
+
+        self.lbl_sin_transito = ft.Container(
+            content=ft.Text(
+                "No hay lotes de mercadería en tránsito pendientes de recepción.",
+                size=13,
+                italic=True,
+                color="#64748B"
+            ),
+            padding=12,
+            alignment=ft.alignment.center,
+            visible=True
+        )
+
+        self.contenedor_seccion_transito = ft.Container(
+            padding=16,
+            bgcolor="#F8FAFC",
+            border_radius=12,
+            border=ft.border.all(1, "#CBD5E1"),
+            visible=True,
+            content=ft.Column([
+                ft.Row([
+                    ft.Row([
+                        ft.Icon(ft.icons.LOCAL_SHIPPING_OUTLINED, color="#059669", size=22),
+                        ft.Text("Traslados en Tránsito (Revisión de Lotes y Mermas)", size=16, weight=ft.FontWeight.BOLD, color="#1E293B"),
+                        self.badge_contador_transito_container
+                    ], spacing=10),
+                    ft.IconButton(
+                        icon=ft.icons.REFRESH,
+                        tooltip="Actualizar traslados en tránsito",
+                        icon_color="#2563EB",
+                        on_click=lambda _: self.cargar_datos_inventario(recargar_bd=True)
+                    )
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Column([self.tabla_en_transito], scroll=ft.ScrollMode.AUTO),
+                self.lbl_sin_transito
+            ], spacing=10, tight=True)
+        )
+
+        # 5. Modal de "Traslado Masivo (Tipo Carrito de Compras)"
+        self.dropdown_origen_traslado = ft.Dropdown(
+            label="Almacén de Origen",
+            options=[],
+            col={"sm": 12, "md": 4},
+            on_change=lambda _: self.filtrar_productos_traslado(),
+            **self.estilo_input
+        )
+        self.dropdown_destino_traslado = ft.Dropdown(
+            label="Almacén de Destino",
+            options=[],
+            col={"sm": 12, "md": 4},
+            **self.estilo_input
+        )
+        self.input_obs_traslado = ft.TextField(
+            label="Observación / Nota de Envío (Opcional)",
+            hint_text="Ej: Envío turno mañana",
+            col={"sm": 12, "md": 4},
+            **self.estilo_input
+        )
+
+        self.input_buscar_prod_traslado = ft.TextField(
+            label="Buscador Manual de Productos (Nombre, Código o SKU)",
+            hint_text="Escribe para filtrar y agregar varios productos al lote...",
+            prefix_icon=ft.icons.SEARCH,
+            suffix=ft.IconButton(
+                icon=ft.icons.CLEAR,
+                icon_size=16,
+                tooltip="Limpiar selección",
+                on_click=self.limpiar_buscador_traslado
+            ),
+            col={"sm": 12, "md": 7},
+            on_change=self.filtrar_productos_traslado,
+            **self.estilo_input
+        )
+        self.input_cantidad_traslado = ft.TextField(
+            label="Cant. a Agregar",
+            value="1",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            input_filter=ft.NumbersOnlyInputFilter(),
+            text_align=ft.TextAlign.CENTER,
+            col={"sm": 6, "md": 2},
+            on_submit=self.agregar_item_carrito_traslado,
+            **self.estilo_input
+        )
+        self.btn_agregar_carrito_traslado = ft.ElevatedButton(
+            "Agregar a Lista",
+            icon=ft.icons.ADD_SHOPPING_CART,
+            bgcolor="#0D9488",
+            color=ft.colors.WHITE,
+            height=42,
+            col={"sm": 6, "md": 3},
+            on_click=self.agregar_item_carrito_traslado
+        )
+
+        self.lista_resultados_traslado = ft.ListView(spacing=2, padding=4, height=130)
+        self.contenedor_resultados_traslado = ft.Container(
+            content=self.lista_resultados_traslado,
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=8,
+            bgcolor=ft.colors.WHITE,
+            visible=False
+        )
+        self.lbl_prod_traslado_sel = ft.Text(
+            "Ningún producto seleccionado (busca arriba por texto para agregar al carrito)",
+            size=12,
+            weight=ft.FontWeight.BOLD,
+            color="#64748B"
+        )
+
+        self.tabla_carrito_traslado = ft.DataTable(
+            heading_row_color="#F1F5F9",
+            heading_row_height=38,
+            data_row_min_height=38,
+            data_row_max_height=46,
+            column_spacing=18,
+            border=ft.border.all(1, "#E2E8F0"),
+            border_radius=8,
+            columns=[
+                ft.DataColumn(ft.Text("#", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Producto (Presentación)", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Disp. Origen", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Cant. a Enviar", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Quitar", weight=ft.FontWeight.BOLD, size=12)),
+            ],
+            rows=[]
+        )
+
+        self.lbl_resumen_carrito_traslado = ft.Text(
+            "📦 Productos en lista: 0  |  Total Unidades a Enviar: 0 uds",
+            size=13,
+            weight=ft.FontWeight.BOLD,
+            color="#0F172A"
+        )
+
+        self.btn_confirmar_envio_traslado = ft.ElevatedButton(
+            "Confirmar Envío del Lote",
+            icon=ft.icons.LOCAL_SHIPPING,
+            bgcolor="#2563EB",
+            color=ft.colors.WHITE,
+            on_click=self.enviar_traslado
+        )
+
+        self.dialogo_traslado = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.icons.SWAP_HORIZ_ROUNDED, color="#2563EB", size=26),
+                ft.Text("Nuevo Traslado Masivo entre Sedes (Carrito de Envío)", weight=ft.FontWeight.BOLD)
+            ], spacing=8),
+            content=ft.Container(
+                width=820,
+                content=ft.Column([
+                    ft.ResponsiveRow([
+                        self.dropdown_origen_traslado,
+                        self.dropdown_destino_traslado,
+                        self.input_obs_traslado
+                    ]),
+                    ft.Divider(height=8),
+                    ft.ResponsiveRow([
+                        self.input_buscar_prod_traslado,
+                        self.input_cantidad_traslado,
+                        self.btn_agregar_carrito_traslado
+                    ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    self.contenedor_resultados_traslado,
+                    ft.Container(
+                        padding=ft.padding.symmetric(horizontal=10, vertical=6),
+                        bgcolor="#F8FAFC",
+                        border_radius=8,
+                        border=ft.border.all(1, "#E2E8F0"),
+                        content=self.lbl_prod_traslado_sel
+                    ),
+                    ft.Container(
+                        height=210,
+                        padding=4,
+                        border=ft.border.all(1, "#E2E8F0"),
+                        border_radius=8,
+                        content=ft.Column([self.tabla_carrito_traslado], scroll=ft.ScrollMode.AUTO)
+                    ),
+                    ft.Row([
+                        self.lbl_resumen_carrito_traslado,
+                        ft.TextButton("Vaciar Lista", icon=ft.icons.CLEAR_ALL, on_click=self.limpiar_carrito_traslado)
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    ft.Text(
+                        "📌 Al confirmar el envío, todo el bloque viaja junto en estado 'EN TRANSITO' y se descuenta del almacén de origen.",
+                        size=12,
+                        italic=True,
+                        color="#64748B"
+                    )
+                ], tight=True, spacing=8)
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=self.cerrar_modal_traslado),
+                self.btn_confirmar_envio_traslado
+            ]
+        )
+        if self.dialogo_traslado not in self.page.overlay:
+            self.page.overlay.append(self.dialogo_traslado)
+
+        # 6. Modal de "Recepción Parcial y Manejo de Excepciones (Mermas)"
+        self.lbl_info_recepcion_lote = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color="#1E293B")
+        self.tabla_detalle_recepcion = ft.DataTable(
+            heading_row_color="#F1F5F9",
+            heading_row_height=40,
+            data_row_min_height=44,
+            data_row_max_height=54,
+            column_spacing=16,
+            border=ft.border.all(1, "#E2E8F0"),
+            border_radius=8,
+            columns=[
+                ft.DataColumn(ft.Text("#", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Producto", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Cant. Enviada", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Estado de Recepción", weight=ft.FontWeight.BOLD, size=12)),
+                ft.DataColumn(ft.Text("Observación / Motivo Merma", weight=ft.FontWeight.BOLD, size=12)),
+            ],
+            rows=[]
+        )
+
+        self.btn_procesar_recepcion_lote = ft.ElevatedButton(
+            "Confirmar Recepción del Lote",
+            icon=ft.icons.CHECK_CIRCLE_OUTLINE,
+            bgcolor="#059669",
+            color=ft.colors.WHITE,
+            on_click=self.confirmar_recepcion_lote_bd
+        )
+
+        self.dialogo_recepcion_lote = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.icons.FACT_CHECK_ROUNDED, color="#059669", size=26),
+                ft.Text("Revisión de Lote y Manejo de Excepciones (Mermas)", weight=ft.FontWeight.BOLD)
+            ], spacing=8),
+            content=ft.Container(
+                width=860,
+                content=ft.Column([
+                    ft.Container(
+                        padding=10,
+                        bgcolor="#F8FAFC",
+                        border_radius=8,
+                        border=ft.border.all(1, "#CBD5E1"),
+                        content=self.lbl_info_recepcion_lote
+                    ),
+                    ft.Text(
+                        "Revisa cada línea del lote enviado. Si un producto se rompió o no llegó, cámbialo a 'EXTRAVIADO' o 'NO LLEGÓ': "
+                        "el sistema solo sumará al almacén destino los productos marcados como 'RECIBIDO'.",
+                        size=12,
+                        color="#475569"
+                    ),
+                    ft.Container(
+                        height=280,
+                        content=ft.Column([self.tabla_detalle_recepcion], scroll=ft.ScrollMode.AUTO)
+                    )
+                ], tight=True, spacing=10)
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=self.cerrar_modal_recepcion_lote),
+                self.btn_procesar_recepcion_lote
+            ]
+        )
+        if self.dialogo_recepcion_lote not in self.page.overlay:
+            self.page.overlay.append(self.dialogo_recepcion_lote)
+
+        self.btn_pag_anterior = ft.OutlinedButton(
+            "Anterior",
+            icon=ft.icons.CHEVRON_LEFT,
+            height=34,
+            disabled=True,
+            on_click=lambda _: self.cambiar_pagina_inventario(-1)
+        )
+        self.lbl_info_paginacion_inv = ft.Text(
+            "Página 1 de 1",
+            size=12,
+            weight=ft.FontWeight.W_600,
+            color="#334155"
+        )
+        self.btn_pag_siguiente = ft.OutlinedButton(
+            "Siguiente",
+            icon=ft.icons.CHEVRON_RIGHT,
+            height=34,
+            disabled=True,
+            on_click=lambda _: self.cambiar_pagina_inventario(1)
+        )
+        self.barra_paginacion_inv = ft.Container(
+            padding=ft.padding.symmetric(horizontal=12, vertical=6),
+            bgcolor="#F8FAFC",
+            border_radius=8,
+            border=ft.border.all(1, "#E2E8F0"),
+            content=ft.Row(
+                [self.btn_pag_anterior, self.lbl_info_paginacion_inv, self.btn_pag_siguiente],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER
+            )
+        )
+
+        # 7. Contenedor Principal del Inventario (Sin botón "+ Agregar Nuevo", reubicado a Compras / Ingresos)
         self.content = ft.Column([
             ft.Row([
-                ft.Text("Gestión de Inventario", size=22, weight=ft.FontWeight.BOLD),
                 ft.Row([
-                    ft.ElevatedButton("Exportar Excel", icon=ft.icons.DOWNLOAD, style=ft.ButtonStyle(bgcolor=ft.colors.BLUE, color=ft.colors.WHITE), on_click=self.exportar_excel),
-                    ft.ElevatedButton("Importar Excel", icon=ft.icons.UPLOAD_FILE, style=ft.ButtonStyle(bgcolor=ft.colors.TEAL_700, color=ft.colors.WHITE), on_click=lambda _: self.file_picker_excel.pick_files(allowed_extensions=["xlsx", "xls"])),
-                    ft.ElevatedButton("Agregar Nuevo", icon=ft.icons.ADD, style=ft.ButtonStyle(bgcolor=ft.colors.GREEN, color=ft.colors.WHITE), on_click=self.abrir_dialogo_nuevo),
-                ], wrap=True)
+                    ft.Icon(ft.icons.INVENTORY_2_ROUNDED, color="#2563EB", size=28),
+                    ft.Text("Gestión de Inventario y Logística", size=22, weight=ft.FontWeight.BOLD)
+                ], spacing=10),
+                ft.Row([
+                    ft.ElevatedButton(
+                        "Nuevo Traslado",
+                        icon=ft.icons.LOCAL_SHIPPING,
+                        style=ft.ButtonStyle(bgcolor="#2563EB", color=ft.colors.WHITE),
+                        on_click=lambda _: self.abrir_modal_traslado(None)
+                    ),
+                    ft.OutlinedButton(
+                        "Traslados en Tránsito",
+                        icon=ft.icons.MOVE_TO_INBOX_ROUNDED,
+                        on_click=self.alternar_panel_transito
+                    ),
+                    ft.ElevatedButton(
+                        "Exportar Excel",
+                        icon=ft.icons.DOWNLOAD,
+                        style=ft.ButtonStyle(bgcolor=ft.colors.BLUE, color=ft.colors.WHITE),
+                        on_click=self.exportar_excel
+                    ),
+                    ft.ElevatedButton(
+                        "Importar Excel",
+                        icon=ft.icons.UPLOAD_FILE,
+                        style=ft.ButtonStyle(bgcolor=ft.colors.TEAL_700, color=ft.colors.WHITE),
+                        on_click=lambda _: self.file_picker_excel.pick_files(allowed_extensions=["xlsx", "xls"])
+                    ),
+                ], wrap=True, spacing=8)
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
+            self.contenedor_seccion_transito,
+            self.contenedor_selector_almacenes,
             ft.ResponsiveRow([self.filtro_cat_inv, self.filtro_nom_inv]),
             self.alerta_no_encontrado,
-            ft.Divider(),
+            self.barra_paginacion_inv,
             ft.Column([self.tabla_inventario], scroll=ft.ScrollMode.AUTO)
-        ])
+        ], spacing=12)

@@ -1,9 +1,10 @@
-from .pos_view import PosView
+from .pos_view import PosView, DataManager
 from .inventario_view import InventarioView
 from .reportes_view import ReportesView
 from .cajas_view import CajasView
 from .config_view import ConfigView
-from .ingresos_view import IngresosView
+from .compras_view import ComprasView
 
-__all__ = ["PosView", "InventarioView", "ReportesView", "CajasView", "ConfigView", "IngresosView"]
+__all__ = ["PosView", "DataManager", "InventarioView", "ReportesView", "CajasView", "ConfigView", "ComprasView"]
+
 

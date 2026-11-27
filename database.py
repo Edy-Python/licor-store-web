@@ -2,7 +2,59 @@ import os
 import mysql.connector
 import mysql.connector.pooling
 from contextlib import contextmanager
-from config import DB_CONFIG
+
+_RUTA_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+try:
+    from dotenv import load_dotenv
+    load_dotenv(_RUTA_ENV)
+except ImportError:
+    if os.path.exists(_RUTA_ENV):
+        with open(_RUTA_ENV, "r", encoding="utf-8") as _f_env:
+            for _lin in _f_env:
+                _s = _lin.strip()
+                if _s and not _s.startswith("#") and "=" in _s:
+                    _k, _v = _s.split("=", 1)
+                    os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
+# ==============================================================================
+# INTERRUPTOR CENTRAL DE BASE DE DATOS (True = Local XAMPP | False = Producción Railway)
+# ==============================================================================
+MODO_LOCAL = False
+
+if MODO_LOCAL:
+    DB_CONFIG = {
+        "host": "127.0.0.1",
+        "user": "root",
+        "password": os.getenv("LOCAL_DB_PASSWORD", ""),
+        "database": "likio_local",
+        "port": 3306
+    }
+    _ETIQUETA_BD = f"[BD ACTIVA] MODO LOCAL -> {DB_CONFIG['host']} / {DB_CONFIG['database']}"
+else:
+    _mysql_url = (os.getenv("MYSQL_URL") or os.getenv("MYSQL_PUBLIC_URL") or "").strip()
+    if _mysql_url.startswith("mysql://"):
+        from urllib.parse import urlparse, unquote
+        _u = urlparse(_mysql_url)
+        DB_CONFIG = {
+            "host": _u.hostname or "autorack.proxy.rlwy.net",
+            "user": unquote(_u.username or "root"),
+            "password": unquote(_u.password or ""),
+            "database": (_u.path or "/railway").lstrip("/") or "railway",
+            "port": int(_u.port or 15565)
+        }
+    else:
+        try:
+            _port_railway = int(os.getenv("DB_PORT") or os.getenv("MYSQLPORT") or 15565)
+        except (ValueError, TypeError):
+            _port_railway = 15565
+        DB_CONFIG = {
+            "host": os.getenv("DB_HOST") or os.getenv("MYSQLHOST") or "autorack.proxy.rlwy.net",
+            "user": os.getenv("DB_USER") or os.getenv("MYSQLUSER") or "root",
+            "password": os.getenv("DB_PASSWORD") or os.getenv("MYSQLPASSWORD") or "LWSwvsNlJSgYvSIHUakxautShyLgNJie",
+            "database": os.getenv("DB_NAME") or os.getenv("MYSQLDATABASE") or "railway",
+            "port": _port_railway
+        }
+    _ETIQUETA_BD = f"[BD ACTIVA] PRODUCCIÓN -> Railway ({DB_CONFIG['host']}:{DB_CONFIG['port']} / {DB_CONFIG['database']})"
 
 try:
     pool_size = int(os.getenv("DB_POOL_SIZE", 10))
@@ -12,18 +64,29 @@ try:
         pool_reset_session=True,
         **DB_CONFIG
     )
+    print(_ETIQUETA_BD)
     print("[INFO] Pool de conexiones MySQL inicializado correctamente.")
 except Exception as ex_pool:
+    print(_ETIQUETA_BD)
     print(f"[AVISO] No se pudo crear el pool ({ex_pool}). Se utilizarán conexiones directas.")
     db_pool = None
 
 def conectar_db():
     if db_pool:
         try:
-            return db_pool.get_connection()
+            conn = db_pool.get_connection()
+            try:
+                conn.ping(reconnect=True, attempts=3, delay=1)
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
+            return conn
         except Exception:
-            return mysql.connector.connect(**DB_CONFIG)
-    return mysql.connector.connect(**DB_CONFIG)
+            return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
+    return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
 
 @contextmanager
 def obtener_cursor(commit=False):
@@ -52,8 +115,9 @@ def obtener_cursor(commit=False):
 
 def inicializar_tablas():
     """
-    Inicializa todas las tablas del sistema POS garantizando integridad referencial,
-    índices de rendimiento y sembrado inicial de datos para nuevos despliegues.
+    Inicializa todas las tablas activas del sistema POS garantizando integridad referencial,
+    índices de rendimiento y sembrado inicial de datos para despliegues locales o en Railway.
+    (No ejecuta DROP COLUMN ni DROP TABLE sobre bases de datos existentes).
     """
     try:
         with obtener_cursor(commit=True) as cursor:
@@ -74,7 +138,6 @@ def inicializar_tablas():
                 cursor.execute("ALTER TABLE configuracion ADD COLUMN referencia VARCHAR(255) DEFAULT ''")
             except Exception:
                 pass
-            # Sembrado inicial de configuración si no existe fila 1
             cursor.execute("""
                 INSERT INTO configuracion (id, nombre_negocio, ruc, direccion, referencia, telefono, mensaje_ticket)
                 VALUES (1, '', '20000000001', 'Av. Principal 123', '', '999999999', '¡Gracias por su preferencia!')
@@ -92,7 +155,6 @@ def inicializar_tablas():
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-            # Sembrado de usuario administrador inicial si la tabla está vacía
             cursor.execute("SELECT COUNT(*) FROM usuarios")
             if cursor.fetchone()[0] == 0:
                 import hashlib
@@ -103,7 +165,55 @@ def inicializar_tablas():
                 """, (admin_pass_hash,))
                 print("[INFO] Usuario admin por defecto creado (admin@admin.com / admin)")
 
-            # 3. TABLA: PRODUCTOS (Catálogo, Precios Multi-Escala y Stock)
+            # 3. TABLA: CATEGORIAS
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS categorias (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    nombre VARCHAR(100) NOT NULL UNIQUE,
+                    color_hex VARCHAR(20) DEFAULT '#64748B'
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 4. TABLA: CLIENTES (CRM Flexible Multimodal sin DNI obligatorio)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS clientes (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    tipo_documento VARCHAR(20) NULL DEFAULT NULL,
+                    numero_documento VARCHAR(30) NULL DEFAULT NULL,
+                    nombre_razon_social VARCHAR(200) NOT NULL DEFAULT 'VARIOS',
+                    celular VARCHAR(30) DEFAULT '',
+                    direccion VARCHAR(255) DEFAULT 'Tacna',
+                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_cli_doc (numero_documento),
+                    INDEX idx_cli_nombre (nombre_razon_social)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            for sql_cli_col in (
+                "ALTER TABLE clientes ADD COLUMN dni VARCHAR(20) NULL DEFAULT NULL",
+                "ALTER TABLE clientes ADD COLUMN nombre VARCHAR(255) NULL DEFAULT ''",
+                "ALTER TABLE clientes ADD COLUMN tipo_documento VARCHAR(20) NULL DEFAULT 'DNI'",
+                "ALTER TABLE clientes ADD COLUMN numero_documento VARCHAR(30) NULL DEFAULT NULL",
+                "ALTER TABLE clientes ADD COLUMN nombre_razon_social VARCHAR(200) NULL DEFAULT 'VARIOS'",
+                "ALTER TABLE clientes ADD COLUMN celular VARCHAR(30) DEFAULT ''",
+                "ALTER TABLE clientes ADD COLUMN direccion VARCHAR(255) DEFAULT 'Tacna'",
+                "ALTER TABLE clientes MODIFY COLUMN tipo_documento VARCHAR(20) NULL DEFAULT NULL",
+                "ALTER TABLE clientes MODIFY COLUMN numero_documento VARCHAR(30) NULL DEFAULT NULL",
+            ):
+                try:
+                    cursor.execute(sql_cli_col)
+                except Exception:
+                    pass
+            try:
+                cursor.execute("""
+                    UPDATE clientes
+                    SET dni = COALESCE(NULLIF(numero_documento, ''), CONCAT('ID-', id)),
+                        nombre = COALESCE(NULLIF(nombre, ''), nombre_razon_social)
+                    WHERE dni IS NULL OR dni = ''
+                """)
+            except Exception:
+                pass
+
+            # 5. TABLA: PRODUCTOS (Esquema Simplificado Unidad/Empaque + Grupo Surtido)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS productos (
                     id_producto INT AUTO_INCREMENT PRIMARY KEY,
@@ -117,28 +227,12 @@ def inicializar_tablas():
                     orden INT NOT NULL DEFAULT 0,
                     costo_uni_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     costo_uni_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_pack4_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_pack4_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_six_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_six_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     costo_caja_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     costo_caja_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_pack15_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_pack15_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_plancha_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_plancha_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_uni_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_uni_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_pack4_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_pack4_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_six_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_six_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_caja_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_caja_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_pack15_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_pack15_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_plancha_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_plancha_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_prod_nombre (nombre),
                     INDEX idx_prod_codigo (codigo_barras),
@@ -147,18 +241,17 @@ def inicializar_tablas():
                     INDEX idx_prod_categoria (categoria)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-            try:
-                cursor.execute("ALTER TABLE productos ADD COLUMN codigo_barras VARCHAR(100) DEFAULT ''")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE productos ADD COLUMN codigo_producto VARCHAR(100) DEFAULT ''")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE productos ADD COLUMN orden INT DEFAULT 0")
-            except Exception:
-                pass
+            for sql_alter_prod in (
+                "ALTER TABLE productos ADD COLUMN grupo_surtido VARCHAR(100) DEFAULT ''",
+                "ALTER TABLE productos ADD COLUMN codigo_barras VARCHAR(100) DEFAULT ''",
+                "ALTER TABLE productos ADD COLUMN codigo_producto VARCHAR(100) DEFAULT ''",
+                "ALTER TABLE productos ADD COLUMN orden INT DEFAULT 0"
+            ):
+                try:
+                    cursor.execute(sql_alter_prod)
+                except Exception:
+                    pass
+
             try:
                 cursor.execute("SELECT COUNT(*) FROM productos WHERE orden = 0")
                 if cursor.fetchone()[0] > 0:
@@ -171,10 +264,113 @@ def inicializar_tablas():
             except Exception:
                 pass
 
-            # 4. TABLA: VENTAS (Cabecera de Transacciones y Finanzas)
+            # 6. TABLA: PRODUCTO_EMPAQUES (Empaques Dinámicos Personalizados)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS producto_empaques (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    id_producto INT NOT NULL,
+                    nombre_empaque VARCHAR(100) NOT NULL,
+                    unidades_contenidas INT NOT NULL DEFAULT 1,
+                    precio_venta_soles DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                    precio_venta_dolares DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                    INDEX idx_pe_producto (id_producto)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 7. TABLAS: ALMACENES Y TRASLADOS (Inventario Multisede)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS almacenes (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    nombre VARCHAR(120) NOT NULL,
+                    direccion VARCHAR(255) DEFAULT 'Tacna',
+                    tipo VARCHAR(50) DEFAULT 'Principal'
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS traslados (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    codigo_lote VARCHAR(50) DEFAULT NULL,
+                    id_producto INT NOT NULL,
+                    id_almacen_origen INT NOT NULL,
+                    id_almacen_destino INT NOT NULL,
+                    cantidad INT NOT NULL DEFAULT 1,
+                    estado VARCHAR(30) NOT NULL DEFAULT 'EN TRANSITO',
+                    observacion VARCHAR(255) DEFAULT '',
+                    fecha_salida DATETIME NOT NULL,
+                    fecha_recepcion DATETIME NULL,
+                    INDEX idx_tras_prod (id_producto),
+                    INDEX idx_tras_estado (estado)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            for sql_alter_tras in (
+                "ALTER TABLE traslados ADD COLUMN codigo_lote VARCHAR(50) DEFAULT NULL",
+                "ALTER TABLE traslados ADD COLUMN observacion VARCHAR(255) DEFAULT ''"
+            ):
+                try:
+                    cursor.execute(sql_alter_tras)
+                except Exception:
+                    pass
+
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS traslados_cabecera (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    codigo_lote VARCHAR(50) NOT NULL UNIQUE,
+                    id_almacen_origen INT NOT NULL,
+                    id_almacen_destino INT NOT NULL,
+                    total_items INT NOT NULL DEFAULT 1,
+                    total_unidades INT NOT NULL DEFAULT 0,
+                    estado VARCHAR(30) NOT NULL DEFAULT 'EN TRANSITO',
+                    observaciones VARCHAR(255) DEFAULT '',
+                    fecha_salida DATETIME NOT NULL,
+                    fecha_recepcion DATETIME NULL,
+                    INDEX idx_lote_estado (estado),
+                    INDEX idx_lote_codigo (codigo_lote)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 8. TABLAS: PROVEEDORES, COMPRAS Y LOTES_INGRESO
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS proveedores (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    ruc VARCHAR(20) NOT NULL,
+                    razon_social VARCHAR(200) NOT NULL,
+                    telefono VARCHAR(50) DEFAULT '',
+                    direccion VARCHAR(255) DEFAULT ''
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS compras (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    id_proveedor INT NOT NULL,
+                    fecha_compra DATETIME NOT NULL,
+                    tipo_comprobante VARCHAR(50) DEFAULT 'Factura',
+                    numero_comprobante VARCHAR(60) DEFAULT '',
+                    estado_pago VARCHAR(30) DEFAULT 'PAGADO',
+                    total_compra DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    INDEX idx_comp_fecha (fecha_compra)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS lotes_ingreso (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    id_compra INT NOT NULL,
+                    id_producto INT NOT NULL,
+                    cantidad_cajas INT NOT NULL DEFAULT 1,
+                    unidades_por_caja INT NOT NULL DEFAULT 1,
+                    cantidad_total_unidades INT NOT NULL DEFAULT 1,
+                    stock_restante INT NOT NULL DEFAULT 1,
+                    precio_compra_caja DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    costo_unitario DECIMAL(12,4) NOT NULL DEFAULT 0.0000,
+                    INDEX idx_lote_prod (id_producto),
+                    INDEX idx_lote_compra (id_compra)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 9. TABLA: VENTAS (Cabecera de Transacciones y Finanzas)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS ventas (
                     id_venta INT AUTO_INCREMENT PRIMARY KEY,
+                    id_cliente INT NULL DEFAULT NULL,
                     codigo_ticket VARCHAR(50) NOT NULL,
                     fecha_emision DATE NOT NULL,
                     hora_emision TIME NOT NULL,
@@ -185,7 +381,7 @@ def inicializar_tablas():
                     total_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     total_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     observaciones TEXT,
-                    condicion_pago VARCHAR(50) DEFAULT 'Al Contado',
+                    condicion_pago VARCHAR(50) DEFAULT 'Contado',
                     metodo_pago VARCHAR(50) DEFAULT 'Efectivo',
                     monto_efectivo DECIMAL(10,2) DEFAULT 0.00,
                     monto_yape DECIMAL(10,2) DEFAULT 0.00,
@@ -196,6 +392,9 @@ def inicializar_tablas():
                     vuelto DECIMAL(10,2) DEFAULT 0.00,
                     utilidad_pen DECIMAL(10,2) DEFAULT 0.00,
                     utilidad_usd DECIMAL(10,2) DEFAULT 0.00,
+                    moneda VARCHAR(20) DEFAULT 'Soles',
+                    tipo_cambio DECIMAL(10,3) DEFAULT 3.750,
+                    garantia_adelanto DECIMAL(10,2) DEFAULT 0.00,
                     estado VARCHAR(50) DEFAULT 'Completada',
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_ventas_fecha (fecha_emision),
@@ -203,16 +402,33 @@ def inicializar_tablas():
                     INDEX idx_ventas_estado (estado)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-            try:
-                cursor.execute("ALTER TABLE ventas ADD COLUMN monto_transferencia DECIMAL(10,2) DEFAULT 0.00")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE ventas ADD COLUMN monto_dolares DECIMAL(10,2) DEFAULT 0.00")
-            except Exception:
-                pass
+            for sql_fk_drop in (
+                "ALTER TABLE ventas DROP FOREIGN KEY fk_venta_cliente",
+                "ALTER TABLE proformas DROP FOREIGN KEY proformas_ibfk_1",
+            ):
+                try:
+                    cursor.execute(sql_fk_drop)
+                except Exception:
+                    pass
+            for sql_alter_ventas in (
+                "ALTER TABLE ventas ADD COLUMN id_cliente INT NULL DEFAULT NULL",
+                "ALTER TABLE ventas MODIFY COLUMN id_cliente INT NULL DEFAULT NULL",
+                "ALTER TABLE ventas ADD COLUMN monto_transferencia DECIMAL(10,2) DEFAULT 0.00",
+                "ALTER TABLE ventas ADD COLUMN monto_dolares DECIMAL(10,2) DEFAULT 0.00",
+                "ALTER TABLE ventas ADD COLUMN moneda VARCHAR(20) DEFAULT 'Soles'",
+                "ALTER TABLE ventas ADD COLUMN tipo_cambio DECIMAL(10,3) DEFAULT 3.750",
+                "ALTER TABLE ventas ADD COLUMN garantia_adelanto DECIMAL(10,2) DEFAULT 0.00",
+                "ALTER TABLE ventas ADD COLUMN fecha_vencimiento DATE DEFAULT NULL",
+                "ALTER TABLE ventas ADD COLUMN garantia_moneda VARCHAR(5) DEFAULT 'PEN'",
+                "ALTER TABLE ventas ADD COLUMN garantia_estado VARCHAR(20) DEFAULT 'NINGUNA'",
+                "ALTER TABLE ventas ADD COLUMN garantia_fecha_devolucion DATETIME DEFAULT NULL"
+            ):
+                try:
+                    cursor.execute(sql_alter_ventas)
+                except Exception:
+                    pass
 
-            # 5. TABLA: DETALLES_VENTA (Ítems Vendidos con Llaves Foráneas)
+            # 10. TABLA: DETALLES_VENTA (Ítems Vendidos con Llaves Foráneas)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS detalles_venta (
                     id_detalle INT AUTO_INCREMENT PRIMARY KEY,
@@ -231,8 +447,49 @@ def inicializar_tablas():
                     INDEX idx_det_producto (id_producto)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            for sql_alter_det in (
+                "ALTER TABLE detalles_venta ADD COLUMN tipo_cambio_aplicado DECIMAL(10,3) DEFAULT NULL",
+                "ALTER TABLE detalle_ventas ADD COLUMN tipo_cambio_aplicado DECIMAL(10,3) DEFAULT NULL"
+            ):
+                try:
+                    cursor.execute(sql_alter_det)
+                except Exception:
+                    pass
 
-            # 6. TABLA: GASTOS (Egresos de Caja y Operativos)
+            # 11. TABLAS: PROFORMAS Y DETALLE_PROFORMAS
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS proformas (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    id_cliente INT NULL DEFAULT NULL,
+                    fecha_emision DATE NOT NULL,
+                    dias_vigencia INT NOT NULL DEFAULT 7,
+                    total DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    estado VARCHAR(30) DEFAULT 'Pendiente',
+                    tipo_cambio DECIMAL(10,3) DEFAULT 3.750,
+                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+            for sql_alter_prof in (
+                "ALTER TABLE proformas MODIFY COLUMN id_cliente INT NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN tipo_cambio DECIMAL(10,3) DEFAULT 3.750",
+            ):
+                try:
+                    cursor.execute(sql_alter_prof)
+                except Exception:
+                    pass
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS detalle_proformas (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    id_proforma INT NOT NULL,
+                    id_producto INT NOT NULL,
+                    cantidad INT NOT NULL DEFAULT 1,
+                    precio_unitario DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                    subtotal DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    INDEX idx_det_prof (id_proforma)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            """)
+
+            # 12. TABLA: GASTOS (Egresos de Caja y Operativos)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS gastos (
                     id_gasto INT AUTO_INCREMENT PRIMARY KEY,
@@ -248,7 +505,7 @@ def inicializar_tablas():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
-            # 7. TABLA: PAGOS_CREDITO (Abonos a Ventas al Crédito)
+            # 13. TABLA: PAGOS_CREDITO (Abonos a Ventas al Crédito)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS pagos_credito (
                     id_pago INT AUTO_INCREMENT PRIMARY KEY,
@@ -266,7 +523,7 @@ def inicializar_tablas():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
-            # 8. TABLA: CIERRES_CAJA (Arqueos y Cuadres Diarios)
+            # 14. TABLA: CIERRES_CAJA (Arqueos y Cuadres Diarios)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS cierres_caja (
                     id_cierre INT AUTO_INCREMENT PRIMARY KEY,
@@ -291,7 +548,7 @@ def inicializar_tablas():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
-            # 9. TABLA: HISTORIAL_INGRESOS (Kardex Físico de Mercadería)
+            # 15. TABLA: HISTORIAL_INGRESOS (Kardex Físico de Mercadería)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS historial_ingresos (
                     id_ingreso INT AUTO_INCREMENT PRIMARY KEY,
@@ -305,55 +562,6 @@ def inicializar_tablas():
                     INDEX idx_hist_fecha (fecha_ingreso)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-
-            # 10. TABLA: INGRESOS_CABECERA (Lotes y Documentos de Compra/Recepción)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS ingresos_cabecera (
-                    id_ingreso INT AUTO_INCREMENT PRIMARY KEY,
-                    fecha DATE NOT NULL,
-                    hora TIME NOT NULL,
-                    usuario VARCHAR(100) DEFAULT 'Admin',
-                    comentarios TEXT,
-                    total_articulos INT NOT NULL DEFAULT 0,
-                    costo_total DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_ing_fecha (fecha)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-            """)
-            try:
-                cursor.execute("ALTER TABLE ingresos_cabecera ADD COLUMN total_articulos INT NOT NULL DEFAULT 0")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE ingresos_cabecera ADD COLUMN costo_total DECIMAL(12,2) NOT NULL DEFAULT 0.00")
-            except Exception:
-                pass
-
-            # 11. TABLA: INGRESOS_DETALLE (Detalle Transaccional de Recepción)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS ingresos_detalle (
-                    id_detalle INT AUTO_INCREMENT PRIMARY KEY,
-                    id_ingreso INT NOT NULL,
-                    id_producto INT NOT NULL,
-                    cantidad INT NOT NULL,
-                    costo_unitario DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    precio_actualizado DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    subtotal_costo DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    detalles_precios TEXT,
-                    FOREIGN KEY (id_ingreso) REFERENCES ingresos_cabecera(id_ingreso) ON DELETE CASCADE,
-                    FOREIGN KEY (id_producto) REFERENCES productos(id_producto) ON DELETE RESTRICT,
-                    INDEX idx_ing_det_ingreso (id_ingreso),
-                    INDEX idx_ing_det_producto (id_producto)
-                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-            """)
-            try:
-                cursor.execute("ALTER TABLE ingresos_detalle ADD COLUMN subtotal_costo DECIMAL(12,2) NOT NULL DEFAULT 0.00")
-            except Exception:
-                pass
-            try:
-                cursor.execute("ALTER TABLE ingresos_detalle ADD COLUMN detalles_precios TEXT")
-            except Exception:
-                pass
 
             print("[INFO] Esquema de Base de Datos verificado e inicializado correctamente.")
     except Exception as ex:

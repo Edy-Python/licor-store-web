@@ -2,14 +2,15 @@ import flet as ft
 import hashlib
 import pandas as pd
 import os
-import datetime
 from database import obtener_cursor
 from time_service import ahora_local
+from .pos_view import DataManager
 
 class ConfigView(ft.Container):
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, fn_actualizar_nombre_negocio=None):
         super().__init__()
         self.page = page
+        self.fn_actualizar_nombre_negocio = fn_actualizar_nombre_negocio
         self.visible = False
         
         self.padding = 25
@@ -42,6 +43,8 @@ class ConfigView(ft.Container):
         except Exception as ex: print(ex)
 
     def guardar_datos_negocio(self, e):
+        if not self.tiene_permiso():
+            return
         try:
             with obtener_cursor(commit=True) as cursor:
                 cursor.execute("""
@@ -56,7 +59,12 @@ class ConfigView(ft.Container):
                     self.input_conf_tel.value,
                     self.input_conf_msg.value
                 ))
+            DataManager.recargar_configuracion()
+            self.page.title = f"{DataManager.nombre_negocio} - Sistema de Gestión"
+            if self.fn_actualizar_nombre_negocio:
+                self.fn_actualizar_nombre_negocio(DataManager.nombre_negocio)
             self.page.open(ft.SnackBar(ft.Text("✅ Datos actualizados", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
+            self.page.update()
         except Exception as ex:
             self.page.open(ft.SnackBar(ft.Text(f"❌ Error al guardar: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
 
@@ -125,12 +133,31 @@ class ConfigView(ft.Container):
         try:
             self.page.open(ft.SnackBar(ft.Text("⏳ Generando respaldo completo...", color=ft.colors.BLACK), bgcolor=ft.colors.YELLOW))
             tablas_a_respaldar = [
-                ("productos", "SELECT * FROM productos ORDER BY id_producto ASC"),
+                (
+                    "productos",
+                    """SELECT id_producto, nombre, presentacion, categoria, grupo_surtido, stock,
+                              codigo_barras, codigo_producto, orden,
+                              costo_uni_pen, costo_uni_usd, costo_caja_pen, costo_caja_usd,
+                              precio_uni_pen, precio_uni_usd, precio_caja_pen, precio_caja_usd
+                       FROM productos ORDER BY id_producto ASC"""
+                ),
+                ("producto_empaques", "SELECT id, id_producto, nombre_empaque, unidades_contenidas, precio_venta_soles, precio_venta_dolares FROM producto_empaques ORDER BY id_producto ASC, unidades_contenidas ASC"),
+                ("categorias", "SELECT id, nombre, color_hex FROM categorias ORDER BY nombre ASC"),
+                ("clientes", "SELECT dni AS id, COALESCE(tipo_documento, 'DNI') AS tipo_documento, COALESCE(NULLIF(numero_documento, ''), dni) AS numero_documento, COALESCE(NULLIF(nombre_razon_social, ''), nombre) AS nombre_razon_social, COALESCE(celular, '') AS celular, COALESCE(direccion, 'Tacna') AS direccion FROM clientes ORDER BY dni DESC"),
+                ("almacenes", "SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC"),
+                ("traslados", "SELECT id, codigo_lote, id_producto, id_almacen_origen, id_almacen_destino, cantidad, estado, observacion, fecha_salida, fecha_recepcion FROM traslados ORDER BY id DESC"),
+                ("traslados_cabecera", "SELECT id, codigo_lote, id_almacen_origen, id_almacen_destino, total_items, total_unidades, estado, observaciones, fecha_salida, fecha_recepcion FROM traslados_cabecera ORDER BY id DESC"),
+                ("proveedores", "SELECT id, ruc, razon_social, telefono, direccion FROM proveedores ORDER BY id ASC"),
+                ("compras", "SELECT id, id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra FROM compras ORDER BY id DESC"),
+                ("lotes_ingreso", "SELECT id, id_compra, id_producto, cantidad_cajas, unidades_por_caja, cantidad_total_unidades, stock_restante, precio_compra_caja, costo_unitario FROM lotes_ingreso ORDER BY id DESC"),
                 ("ventas", "SELECT * FROM ventas ORDER BY id_venta DESC"),
                 ("detalles_venta", "SELECT * FROM detalles_venta ORDER BY id_detalle DESC"),
+                ("proformas", "SELECT * FROM proformas ORDER BY id DESC"),
+                ("detalle_proformas", "SELECT * FROM detalle_proformas ORDER BY id DESC"),
                 ("historial_ingresos", "SELECT * FROM historial_ingresos ORDER BY id_ingreso DESC"),
                 ("gastos", "SELECT * FROM gastos ORDER BY id_gasto DESC"),
                 ("pagos_credito", "SELECT * FROM pagos_credito ORDER BY id_pago DESC"),
+                ("cierres_caja", "SELECT * FROM cierres_caja ORDER BY id_cierre DESC"),
                 ("configuracion", "SELECT * FROM configuracion"),
                 ("usuarios", "SELECT id, nombre, email, rol FROM usuarios")
             ]
