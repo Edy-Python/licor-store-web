@@ -1235,6 +1235,9 @@ class CajasView(ft.Container):
             self.page.open(ft.SnackBar(ft.Text(f"❌ Error al guardar gasto: {ex}"), bgcolor=ft.colors.RED))
 
     def _eliminar_gasto_bd_confirmado(self, id_g):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede eliminar gastos.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            return
         try:
             with obtener_cursor(commit=True) as cursor:
                 cursor.execute("DELETE FROM gastos WHERE id_gasto = %s", (id_g,))

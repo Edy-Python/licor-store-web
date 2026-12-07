@@ -1,7 +1,66 @@
+import hashlib
+import hmac
+import logging
 import os
+import threading
+import time
 import mysql.connector
 import mysql.connector.pooling
 from contextlib import contextmanager
+
+logger = logging.getLogger("likio.database")
+if not logging.getLogger().handlers:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    )
+logging.getLogger("mysql.connector").setLevel(logging.WARNING)
+
+PBKDF2_ITERATIONS = 260000
+
+
+def hash_password(plain: str) -> str:
+    """Genera un hash seguro PBKDF2-HMAC-SHA256 con salt aleatorio de 16 bytes."""
+    if plain is None:
+        raise ValueError("La contraseña no puede ser nula.")
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(plain).encode("utf-8"), salt, PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt.hex()}${dk.hex()}"
+
+
+def es_hash_sha256_legado(stored_hash: str) -> bool:
+    """Detecta si un hash almacenado corresponde al formato legado SHA-256 (64 hex sin '$')."""
+    s = str(stored_hash or "").strip()
+    return len(s) == 64 and "$" not in s and all(c in "0123456789abcdefABCDEF" for c in s)
+
+
+def verify_password(plain: str, stored_hash: str) -> bool:
+    """Verifica contraseñas en formato PBKDF2-SHA256 o SHA-256 legado usando comparación en tiempo constante."""
+    if plain is None or not stored_hash:
+        return False
+    s_hash = str(stored_hash).strip()
+    plain_bytes = str(plain).encode("utf-8")
+
+    if s_hash.startswith("pbkdf2_sha256$"):
+        partes = s_hash.split("$")
+        if len(partes) != 4:
+            return False
+        try:
+            iteraciones = int(partes[1])
+            salt = bytes.fromhex(partes[2])
+            esperado_hex = partes[3].lower()
+        except (ValueError, TypeError):
+            return False
+        if iteraciones <= 0 or not salt or not esperado_hex:
+            return False
+        calculado_hex = hashlib.pbkdf2_hmac("sha256", plain_bytes, salt, iteraciones).hex()
+        return hmac.compare_digest(calculado_hex, esperado_hex)
+
+    if es_hash_sha256_legado(s_hash):
+        calculado_legado = hashlib.sha256(plain_bytes).hexdigest()
+        return hmac.compare_digest(calculado_legado, s_hash.lower())
+
+    return False
 
 _RUTA_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 try:
@@ -17,17 +76,33 @@ except ImportError:
                     os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
 # ==============================================================================
-# INTERRUPTOR CENTRAL DE BASE DE DATOS (True = Local XAMPP | False = Producción Railway)
+# DETECCIÓN AUTOMÁTICA DE ENTORNO (Local vs Producción Railway, forzado opcional vía APP_ENV)
 # ==============================================================================
-MODO_LOCAL = False
+_app_env = (os.getenv("APP_ENV") or "").strip().lower()
+if _app_env == "local":
+    MODO_LOCAL = True
+elif _app_env in ("production", "prod"):
+    MODO_LOCAL = False
+else:
+    if _app_env:
+        logger.warning("Valor APP_ENV='%s' no reconocido (use 'local' o 'production'). Aplicando autodetección.", _app_env)
+    _tiene_entorno_produccion = any(
+        bool((os.getenv(_k) or "").strip())
+        for _k in ("MYSQL_URL", "MYSQL_PUBLIC_URL", "RAILWAY_ENVIRONMENT", "MYSQLHOST")
+    )
+    MODO_LOCAL = not _tiene_entorno_produccion
 
 if MODO_LOCAL:
+    try:
+        _port_local = int(os.getenv("LOCAL_DB_PORT") or 3306)
+    except (ValueError, TypeError):
+        _port_local = 3306
     DB_CONFIG = {
-        "host": "127.0.0.1",
-        "user": "root",
+        "host": (os.getenv("LOCAL_DB_HOST") or "127.0.0.1").strip(),
+        "user": (os.getenv("LOCAL_DB_USER") or "root").strip(),
         "password": os.getenv("LOCAL_DB_PASSWORD", ""),
-        "database": "likio_local",
-        "port": 3306
+        "database": (os.getenv("LOCAL_DB_NAME") or "likio_local").strip(),
+        "port": _port_local
     }
     _ETIQUETA_BD = f"[BD ACTIVA] MODO LOCAL -> {DB_CONFIG['host']} / {DB_CONFIG['database']}"
 else:
@@ -35,27 +110,66 @@ else:
     if _mysql_url.startswith("mysql://"):
         from urllib.parse import urlparse, unquote
         _u = urlparse(_mysql_url)
+        _db_name_url = (_u.path or "").lstrip("/")
+        _faltantes_url = []
+        if not _u.hostname:
+            _faltantes_url.append("hostname en MYSQL_URL")
+        if not _u.username:
+            _faltantes_url.append("username en MYSQL_URL")
+        if _u.password is None or _u.password == "":
+            _faltantes_url.append("password en MYSQL_URL")
+        if not _db_name_url:
+            _faltantes_url.append("database en MYSQL_URL")
+        if _faltantes_url:
+            raise RuntimeError(
+                "Configuración de producción incompleta en MYSQL_URL/MYSQL_PUBLIC_URL. Faltan: "
+                + ", ".join(_faltantes_url)
+            )
         DB_CONFIG = {
-            "host": _u.hostname or "autorack.proxy.rlwy.net",
-            "user": unquote(_u.username or "root"),
-            "password": unquote(_u.password or ""),
-            "database": (_u.path or "/railway").lstrip("/") or "railway",
-            "port": int(_u.port or 15565)
+            "host": _u.hostname,
+            "user": unquote(_u.username),
+            "password": unquote(_u.password),
+            "database": _db_name_url,
+            "port": int(_u.port or 3306)
         }
     else:
+        _host_prod = (os.getenv("MYSQLHOST") or os.getenv("DB_HOST") or "").strip()
+        _user_prod = (os.getenv("MYSQLUSER") or os.getenv("DB_USER") or "").strip()
+        _pass_prod = os.getenv("MYSQLPASSWORD") if os.getenv("MYSQLPASSWORD") not in (None, "") else os.getenv("DB_PASSWORD")
+        _name_prod = (os.getenv("MYSQLDATABASE") or os.getenv("DB_NAME") or "").strip()
+        _port_raw = (os.getenv("MYSQLPORT") or os.getenv("DB_PORT") or "").strip()
+
+        _faltantes_prod = []
+        if not _host_prod:
+            _faltantes_prod.append("MYSQLHOST (o DB_HOST)")
+        if not _user_prod:
+            _faltantes_prod.append("MYSQLUSER (o DB_USER)")
+        if _pass_prod is None or str(_pass_prod) == "":
+            _faltantes_prod.append("MYSQLPASSWORD (o DB_PASSWORD)")
+        if not _name_prod:
+            _faltantes_prod.append("MYSQLDATABASE (o DB_NAME)")
+        if not _port_raw:
+            _faltantes_prod.append("MYSQLPORT (o DB_PORT)")
+        if _faltantes_prod:
+            raise RuntimeError(
+                "Faltan variables de entorno obligatorias para MySQL en producción (o defina MYSQL_URL): "
+                + ", ".join(_faltantes_prod)
+            )
         try:
-            _port_railway = int(os.getenv("DB_PORT") or os.getenv("MYSQLPORT") or 15565)
-        except (ValueError, TypeError):
-            _port_railway = 15565
+            _port_railway = int(_port_raw)
+        except (ValueError, TypeError) as _exc_p:
+            raise RuntimeError(f"Puerto MySQL inválido en MYSQLPORT/DB_PORT: '{_port_raw}'") from _exc_p
+
         DB_CONFIG = {
-            "host": os.getenv("DB_HOST") or os.getenv("MYSQLHOST") or "autorack.proxy.rlwy.net",
-            "user": os.getenv("DB_USER") or os.getenv("MYSQLUSER") or "root",
-            "password": os.getenv("DB_PASSWORD") or os.getenv("MYSQLPASSWORD") or "LWSwvsNlJSgYvSIHUakxautShyLgNJie",
-            "database": os.getenv("DB_NAME") or os.getenv("MYSQLDATABASE") or "railway",
+            "host": _host_prod,
+            "user": _user_prod,
+            "password": str(_pass_prod),
+            "database": _name_prod,
             "port": _port_railway
         }
     _ETIQUETA_BD = f"[BD ACTIVA] PRODUCCIÓN -> Railway ({DB_CONFIG['host']}:{DB_CONFIG['port']} / {DB_CONFIG['database']})"
 
+_pool_init_lock = threading.Lock()
 try:
     pool_size = int(os.getenv("DB_POOL_SIZE", 10))
     db_pool = mysql.connector.pooling.MySQLConnectionPool(
@@ -68,25 +182,48 @@ try:
     print("[INFO] Pool de conexiones MySQL inicializado correctamente.")
 except Exception as ex_pool:
     print(_ETIQUETA_BD)
-    print(f"[AVISO] No se pudo crear el pool ({ex_pool}). Se utilizarán conexiones directas.")
+    logger.warning("No se pudo inicializar el pool MySQL al importar (%s). Se reintentará bajo demanda.", ex_pool)
     db_pool = None
 
+
 def conectar_db():
-    if db_pool:
+    global db_pool
+    if db_pool is None:
+        with _pool_init_lock:
+            if db_pool is None:
+                try:
+                    _ps = int(os.getenv("DB_POOL_SIZE", 10))
+                    db_pool = mysql.connector.pooling.MySQLConnectionPool(
+                        pool_name="licor_store_pool",
+                        pool_size=_ps,
+                        pool_reset_session=True,
+                        **DB_CONFIG
+                    )
+                except Exception as ex_init:
+                    logger.error("Fallo crítico inicializando el pool de conexiones MySQL: %s", ex_init)
+                    raise RuntimeError("No se pudo inicializar el pool de conexiones a MySQL.") from ex_init
+
+    ultimo_error = None
+    for intento in range(3):
+        conn = None
         try:
             conn = db_pool.get_connection()
-            try:
-                conn.ping(reconnect=True, attempts=3, delay=1)
-            except Exception:
+            conn.ping(reconnect=True, attempts=2, delay=1)
+            return conn
+        except Exception as ex_conn:
+            ultimo_error = ex_conn
+            if conn is not None:
                 try:
                     conn.close()
                 except Exception:
                     pass
-                return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
-            return conn
-        except Exception:
-            return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
-    return mysql.connector.connect(**DB_CONFIG, connection_timeout=10)
+            if intento < 2:
+                time.sleep(0.3)
+
+    logger.error("Pool de conexiones MySQL agotado o no disponible tras 2 reintentos: %s", ultimo_error)
+    raise RuntimeError(
+        "El pool de conexiones a MySQL se encuentra agotado o temporalmente no disponible."
+    ) from ultimo_error
 
 @contextmanager
 def obtener_cursor(commit=False):
@@ -134,10 +271,14 @@ def inicializar_tablas():
                     actualizado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-            try:
-                cursor.execute("ALTER TABLE configuracion ADD COLUMN referencia VARCHAR(255) DEFAULT ''")
-            except Exception:
-                pass
+            for sql_alter_conf in (
+                "ALTER TABLE configuracion ADD COLUMN referencia VARCHAR(255) DEFAULT ''",
+                "ALTER TABLE configuracion ADD COLUMN tipo_cambio DECIMAL(10,3) DEFAULT 3.750",
+            ):
+                try:
+                    cursor.execute(sql_alter_conf)
+                except Exception:
+                    pass
             cursor.execute("""
                 INSERT INTO configuracion (id, nombre_negocio, ruc, direccion, referencia, telefono, mensaje_ticket)
                 VALUES (1, '', '20000000001', 'Av. Principal 123', '', '999999999', '¡Gracias por su preferencia!')
@@ -157,13 +298,19 @@ def inicializar_tablas():
             """)
             cursor.execute("SELECT COUNT(*) FROM usuarios")
             if cursor.fetchone()[0] == 0:
-                import hashlib
-                admin_pass_hash = hashlib.sha256("admin".encode()).hexdigest()
+                admin_default_pw = (os.getenv("ADMIN_DEFAULT_PASSWORD") or "").strip()
+                if not admin_default_pw:
+                    admin_default_pw = "admin"
+                    logger.warning(
+                        "[SEGURIDAD] ADMIN_DEFAULT_PASSWORD no está configurada en .env. "
+                        "Se creó el usuario inicial admin@admin.com con clave temporal; cámbiela inmediatamente."
+                    )
+                admin_pass_hash = hash_password(admin_default_pw)
                 cursor.execute("""
                     INSERT INTO usuarios (nombre, email, password_hash, rol)
                     VALUES ('Administrador', 'admin@admin.com', %s, 'admin')
                 """, (admin_pass_hash,))
-                print("[INFO] Usuario admin por defecto creado (admin@admin.com / admin)")
+                logger.info("Usuario administrador inicial creado correctamente (admin@admin.com).")
 
             # 3. TABLA: CATEGORIAS
             cursor.execute("""
@@ -347,9 +494,19 @@ def inicializar_tablas():
                     numero_comprobante VARCHAR(60) DEFAULT '',
                     estado_pago VARCHAR(30) DEFAULT 'PAGADO',
                     total_compra DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    moneda VARCHAR(10) DEFAULT 'USD',
+                    almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal',
                     INDEX idx_comp_fecha (fecha_compra)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            for sql_alter_comp in (
+                "ALTER TABLE compras ADD COLUMN moneda VARCHAR(10) DEFAULT 'USD'",
+                "ALTER TABLE compras ADD COLUMN almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal'",
+            ):
+                try:
+                    cursor.execute(sql_alter_comp)
+                except Exception:
+                    pass
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS lotes_ingreso (
                     id INT AUTO_INCREMENT PRIMARY KEY,

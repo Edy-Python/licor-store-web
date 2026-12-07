@@ -1,5 +1,9 @@
 import hashlib
+import hmac
+import logging
 import os
+import secrets
+import threading
 import time
 import flet as ft
 
@@ -9,8 +13,59 @@ try:
 except ImportError:
     pass
 
-from database import inicializar_tablas, obtener_cursor, MODO_LOCAL
+from database import (
+    inicializar_tablas,
+    obtener_cursor,
+    MODO_LOCAL,
+    hash_password,
+    verify_password,
+    es_hash_sha256_legado,
+)
 from views import DataManager, PosView, InventarioView, ReportesView, CajasView, ConfigView, ComprasView
+
+logger = logging.getLogger("likio.auth")
+
+_session_secret_env = (os.getenv("SESSION_SECRET") or "").strip()
+if _session_secret_env:
+    _SESSION_SECRET_KEY = _session_secret_env.encode("utf-8")
+else:
+    _SESSION_SECRET_KEY = secrets.token_hex(32).encode("utf-8")
+    logger.warning(
+        "[SEGURIDAD] SESSION_SECRET no está definido en las variables de entorno. "
+        "Se generó una clave aleatoria temporal para esta instancia (las sesiones se invalidarán al reiniciar)."
+    )
+
+
+def crear_token_sesion(id_usuario: int) -> str:
+    """Genera un token de sesión firmado con HMAC-SHA256 conteniendo únicamente id_usuario y firma."""
+    payload = str(int(id_usuario))
+    firma = hmac.new(_SESSION_SECRET_KEY, payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{firma}"
+
+
+def verificar_token_sesion(token: str) -> int | None:
+    """Valida la firma HMAC-SHA256 del session_token y retorna id_usuario o None si es inválido."""
+    if not token or not isinstance(token, str) or "." not in token:
+        return None
+    partes = token.split(".")
+    if len(partes) != 2:
+        return None
+    id_str, firma_recibida = partes[0].strip(), partes[1].strip()
+    if not id_str.isdigit() or not firma_recibida:
+        return None
+    firma_esperada = hmac.new(_SESSION_SECRET_KEY, id_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(firma_recibida, firma_esperada):
+        return None
+    return int(id_str)
+
+
+def _limpiar_storage_sesion(page: ft.Page):
+    """Elimina session_token y cualquier clave plana heredada del almacenamiento del navegador."""
+    for clave in ("session_token", "rol_usuario", "nombre_usuario", "id_usuario"):
+        try:
+            page.client_storage.remove(clave)
+        except Exception:
+            pass
 
 
 def main(page: ft.Page):
@@ -31,7 +86,7 @@ def main(page: ft.Page):
     # -------------------------------------------------------------
     accion_guardada = {"fn": None}  
     
-    input_pass_seguridad = ft.TextField(
+    input_pass_seguridad = ft.TextField(    
         label="Contraseña de Administrador", 
         password=True, 
         can_reveal_password=True,
@@ -40,15 +95,13 @@ def main(page: ft.Page):
     
     def confirmar_seguridad(e):
         password = input_pass_seguridad.value or ""
-        hash_ingresado = hashlib.sha256(password.encode()).hexdigest()
-        
         try:
             with obtener_cursor() as cursor:
                 cursor.execute(
-                    "SELECT id FROM usuarios WHERE TRIM(LOWER(rol)) = 'admin' AND password_hash = %s",
-                    (hash_ingresado,)
+                    "SELECT id, password_hash FROM usuarios WHERE TRIM(LOWER(rol)) = 'admin'"
                 )
-                es_admin = cursor.fetchone()
+                filas_admin = cursor.fetchall()
+            es_admin = any(verify_password(password, r[1]) for r in filas_admin if r and r[1])
         except Exception as ex:
             print(f"Error técnico en seguridad: {ex}")
             es_admin = False
@@ -134,6 +187,7 @@ def main(page: ft.Page):
     # 3. ENRUTADOR Y CONTROL DE NAVEGACIÓN
     # -------------------------------------------------------------
     def cambiar_vista(e):
+        DataManager.flush_tc_pendiente()
         nombre_boton = e.control.data
         
         # Iterar sobre las vistas: ocultar todas y encender únicamente la elegida
@@ -247,9 +301,7 @@ def main(page: ft.Page):
     # 6. GESTIÓN DE SESIÓN Y LOGIN
     # -------------------------------------------------------------
     def cerrar_sesion(e):
-        page.client_storage.remove("rol_usuario")
-        page.client_storage.remove("nombre_usuario")
-        page.client_storage.remove("id_usuario")
+        _limpiar_storage_sesion(page)
 
         page.rol_usuario = None 
         page.nombre_usuario = None
@@ -288,7 +340,6 @@ def main(page: ft.Page):
 
         usuario_email = (input_usuario.value or "").strip()
         password = input_password.value or ""
-        hash_ingresado = hashlib.sha256(password.encode()).hexdigest()
 
         try:
             with obtener_cursor() as cursor:
@@ -304,19 +355,31 @@ def main(page: ft.Page):
             page.update()
             return
 
-        if not datos_usuario or hash_ingresado != datos_usuario[3]:
+        if not datos_usuario or not verify_password(password, datos_usuario[3]):
             page.open(ft.SnackBar(ft.Text("Credenciales incorrectas", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
             btn_login.disabled = False
             btn_login.text = "Iniciar Sesión"
             page.update()
             return
 
-        page.id_usuario = datos_usuario[0]
-        page.nombre_usuario = datos_usuario[1]
-        page.rol_usuario = datos_usuario[2]
-        page.client_storage.set("id_usuario", page.id_usuario)
-        page.client_storage.set("nombre_usuario", page.nombre_usuario)
-        page.client_storage.set("rol_usuario", page.rol_usuario)
+        # Migración silenciosa de hash legado SHA-256 (64 hex sin '$') a PBKDF2-SHA256
+        if es_hash_sha256_legado(datos_usuario[3]):
+            try:
+                nuevo_hash = hash_password(password)
+                with obtener_cursor(commit=True) as cur_mig:
+                    cur_mig.execute(
+                        "UPDATE usuarios SET password_hash = %s WHERE id = %s",
+                        (nuevo_hash, int(datos_usuario[0]))
+                    )
+                logger.info("Hash de contraseña migrado a PBKDF2-SHA256 para usuario id=%s.", datos_usuario[0])
+            except Exception as ex_mig:
+                logger.warning("No se pudo migrar hash legado para usuario id=%s: %s", datos_usuario[0], ex_mig)
+
+        page.id_usuario = int(datos_usuario[0])
+        page.nombre_usuario = (datos_usuario[1] or "").strip()
+        page.rol_usuario = (datos_usuario[2] or "").strip().lower()
+        _limpiar_storage_sesion(page)
+        page.client_storage.set("session_token", crear_token_sesion(page.id_usuario))
         
         btn_login.disabled = False
         btn_login.text = "Iniciar Sesión"
@@ -368,33 +431,42 @@ def main(page: ft.Page):
     )
 
     # -------------------------------------------------------------
-    # 7. VERIFICACIÓN DE SESIÓN PERSISTENTE Y MONTAJE FINAL
+    # 7. VERIFICACIÓN DE SESIÓN PERSISTENTE (HMAC + BD REAL) Y MONTAJE FINAL
     # -------------------------------------------------------------
-    rol_guardado = page.client_storage.get("rol_usuario")
-    nombre_guardado = page.client_storage.get("nombre_usuario")
-    id_guardado = page.client_storage.get("id_usuario")
-    
-    if rol_guardado:
-        page.rol_usuario = rol_guardado
-        page.id_usuario = id_guardado
+    token_guardado = None
+    try:
+        token_guardado = page.client_storage.get("session_token")
+    except Exception:
+        token_guardado = None
 
-        if not nombre_guardado or str(nombre_guardado).strip().upper() in ("", "USUARIO", "ADMIN"):
-            if id_guardado:
-                try:
-                    with obtener_cursor() as cursor:
-                        cursor.execute("SELECT nombre FROM usuarios WHERE id = %s", (id_guardado,))
-                        fila_usuario = cursor.fetchone()
-                        if fila_usuario and fila_usuario[0]:
-                            nombre_guardado = fila_usuario[0].strip()
-                            page.client_storage.set("nombre_usuario", nombre_guardado)
-                except Exception:
-                    pass
+    id_sesion = verificar_token_sesion(token_guardado) if token_guardado else None
+    fila_usuario_bd = None
+    if id_sesion is not None:
+        try:
+            with obtener_cursor() as cursor:
+                cursor.execute("SELECT id, nombre, rol FROM usuarios WHERE id = %s", (id_sesion,))
+                fila_usuario_bd = cursor.fetchone()
+        except Exception as ex_ses:
+            logger.error("Error consultando usuario de sesión en MySQL: %s", ex_ses)
+            fila_usuario_bd = None
 
-        page.nombre_usuario = nombre_guardado or ""
+    if fila_usuario_bd:
+        page.id_usuario = int(fila_usuario_bd[0])
+        page.nombre_usuario = (fila_usuario_bd[1] or "").strip()
+        page.rol_usuario = (fila_usuario_bd[2] or "").strip().lower()
+        for _k_ant in ("rol_usuario", "nombre_usuario", "id_usuario"):
+            try:
+                page.client_storage.remove(_k_ant)
+            except Exception:
+                pass
         vista_login.visible = False
         vista_dashboard.visible = True
         aplicar_permisos_usuario()
     else:
+        _limpiar_storage_sesion(page)
+        page.id_usuario = None
+        page.nombre_usuario = None
+        page.rol_usuario = None
         vista_login.visible = True
         vista_dashboard.visible = False
 
@@ -402,27 +474,62 @@ def main(page: ft.Page):
     page.add(vista_login, vista_dashboard)
 
 
-def limpiar_assets_antiguos(directorio, dias=30):
-    try:
-        if not os.path.exists(directorio):
-            return
-        limite = time.time() - (dias * 86400)
-        for archivo in os.listdir(directorio):
-            if archivo.endswith(".pdf") or archivo.endswith(".xlsx"):
+_ARCHIVOS_ASSETS_PROTEGIDOS = {"logolk.png"}
+_ASSETS_LOCK = threading.Lock()
+
+
+def limpiar_assets_antiguos(directorio, max_edad_xlsx_min=30, max_edad_pdf_horas=24):
+    """
+    Limpia archivos temporales exportados en assets/ preservando siempre recursos base (LogoLK.png, *.otf):
+    - Elimina .xlsx con antigüedad > 30 minutos.
+    - Elimina .pdf con antigüedad > 24 horas.
+    """
+    with _ASSETS_LOCK:
+        try:
+            if not os.path.exists(directorio):
+                return
+            ahora = time.time()
+            ttl_xlsx = max_edad_xlsx_min * 60
+            ttl_pdf = max_edad_pdf_horas * 3600
+
+            for archivo in os.listdir(directorio):
+                nom_low = archivo.lower()
+                if nom_low in _ARCHIVOS_ASSETS_PROTEGIDOS or nom_low.endswith(".otf"):
+                    continue
                 ruta = os.path.join(directorio, archivo)
-                if os.path.isfile(ruta) and os.path.getmtime(ruta) < limite:
+                if not os.path.isfile(ruta):
+                    continue
+                edad_seg = ahora - os.path.getmtime(ruta)
+                if nom_low.endswith(".xlsx") and edad_seg > ttl_xlsx:
                     try:
                         os.remove(ruta)
                     except Exception:
                         pass
-    except Exception as ex:
-        print(f"Error limpiando assets antiguos: {ex}")
+                elif nom_low.endswith(".pdf") and edad_seg > ttl_pdf:
+                    try:
+                        os.remove(ruta)
+                    except Exception:
+                        pass
+        except Exception as ex:
+            logger.warning("Aviso limpiando assets temporales: %s", ex)
+
+
+def _iniciar_limpieza_periodica_assets(directorio, intervalo_seg=900):
+    """Ejecuta en segundo plano (hilo daemon) la limpieza de assets/ cada 15 minutos."""
+    def _loop():
+        while True:
+            time.sleep(intervalo_seg)
+            limpiar_assets_antiguos(directorio)
+
+    hilo = threading.Thread(target=_loop, name="AssetsCleanupDaemon", daemon=True)
+    hilo.start()
 
 
 directorio_base = os.path.dirname(os.path.abspath(__file__))
 directorio_assets = os.path.join(directorio_base, "assets")
 os.makedirs(directorio_assets, exist_ok=True)
-limpiar_assets_antiguos(directorio_assets, dias=30)
+limpiar_assets_antiguos(directorio_assets)
+_iniciar_limpieza_periodica_assets(directorio_assets, intervalo_seg=900)
 
 # Inicialización única de tablas y esquemas al arrancar el servidor
 inicializar_tablas()

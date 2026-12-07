@@ -2,6 +2,7 @@ import flet as ft
 import datetime
 import pandas as pd
 import os
+import secrets
 from database import obtener_cursor
 from pdf_generator import exportar_ticket_pdf
 from time_service import ahora_local, fecha_local
@@ -409,7 +410,14 @@ class ReportesView(ft.Container):
         return multiplicadores_clasicos.get(emp_limpio.upper(), 1)
 
     def anular_venta(self, id_v, cod_ticket):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede anular ventas.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            return
+
         def confirmar_anulacion(e):
+            if getattr(self.page, "rol_usuario", None) != "admin":
+                self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede anular ventas.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+                return
             e.control.disabled = True
             self.page.update()
             try:
@@ -523,10 +531,11 @@ class ReportesView(ft.Container):
 
             df = pd.DataFrame(filas, columns=columnas_sql)
 
-            os.makedirs("assets", exist_ok=True)
+            dir_assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+            os.makedirs(dir_assets, exist_ok=True)
             timestamp = ahora_local().strftime("%Y%m%d_%H%M%S")
-            nombre_archivo = f"Reporte_Ventas_{timestamp}.xlsx"
-            ruta_archivo = os.path.join("assets", nombre_archivo)
+            nombre_archivo = f"Reporte_Ventas_{timestamp}_{secrets.token_urlsafe(8)}.xlsx"
+            ruta_archivo = os.path.join(dir_assets, nombre_archivo)
             df.to_excel(ruta_archivo, index=False)
 
             self.page.launch_url(f"/{nombre_archivo}", web_window_name="_blank")

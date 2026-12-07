@@ -1,8 +1,8 @@
 import flet as ft
-import hashlib
 import pandas as pd
 import os
-from database import obtener_cursor
+import secrets
+from database import obtener_cursor, hash_password, verify_password
 from time_service import ahora_local
 from .pos_view import DataManager
 
@@ -28,10 +28,15 @@ class ConfigView(ft.Container):
         return True
 
     def cargar_datos_negocio(self):
+        DataManager.flush_tc_pendiente()
         try:
             with obtener_cursor() as cursor:
-                cursor.execute("SELECT nombre_negocio, ruc, direccion, telefono, mensaje_ticket, COALESCE(referencia, '') FROM configuracion LIMIT 1")
-                datos = cursor.fetchone()
+                try:
+                    cursor.execute("SELECT nombre_negocio, ruc, direccion, telefono, mensaje_ticket, COALESCE(referencia, ''), tipo_cambio FROM configuracion ORDER BY id ASC LIMIT 1")
+                    datos = cursor.fetchone()
+                except Exception:
+                    cursor.execute("SELECT nombre_negocio, ruc, direccion, telefono, mensaje_ticket, COALESCE(referencia, '') FROM configuracion ORDER BY id ASC LIMIT 1")
+                    datos = cursor.fetchone()
                 if datos:
                     self.input_conf_nombre.value = datos[0] or ""
                     self.input_conf_ruc.value = datos[1] or ""
@@ -39,27 +44,74 @@ class ConfigView(ft.Container):
                     self.input_conf_tel.value = datos[3] or ""
                     self.input_conf_msg.value = datos[4] or ""
                     self.input_conf_ref.value = datos[5] or ""
+                    if len(datos) > 6 and datos[6] is not None:
+                        tc_v = DataManager.parsear_tc_valido(datos[6])
+                        if tc_v is not None:
+                            DataManager.tc_actual = tc_v
+                self.input_conf_tc.value = DataManager.formatear_tc(DataManager.tc_actual)
             self.page.update()
         except Exception as ex: print(ex)
+
+    def al_cambiar_tc_config_memoria(self, e=None):
+        if getattr(self.page, 'rol_usuario', None) != "admin":
+            return
+        DataManager.programar_guardado_tc(self.input_conf_tc.value)
+
+    def persistir_tc_config_rapido(self, e=None):
+        if getattr(self.page, 'rol_usuario', None) != "admin":
+            return
+        guardado = DataManager.guardar_tipo_cambio(self.input_conf_tc.value)
+        tc_final = guardado if guardado is not None else float(DataManager.tc_actual)
+        self.input_conf_tc.value = DataManager.formatear_tc(tc_final)
+        self.page.update()
 
     def guardar_datos_negocio(self, e):
         if not self.tiene_permiso():
             return
+        tc_val = DataManager.guardar_tipo_cambio(self.input_conf_tc.value)
+        if tc_val is None:
+            self.page.open(ft.SnackBar(ft.Text("⚠️ Ingresa un Tipo de Cambio numérico válido mayor a 0.5.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            try:
+                self.input_conf_tc.focus()
+                self.page.update()
+            except Exception:
+                pass
+            return
         try:
             with obtener_cursor(commit=True) as cursor:
-                cursor.execute("""
-                    UPDATE configuracion 
-                    SET nombre_negocio=%s, ruc=%s, direccion=%s, referencia=%s, telefono=%s, mensaje_ticket=%s 
-                    WHERE id=1
-                """, (
-                    self.input_conf_nombre.value,
-                    self.input_conf_ruc.value,
-                    self.input_conf_dir.value,
-                    self.input_conf_ref.value,
-                    self.input_conf_tel.value,
-                    self.input_conf_msg.value
-                ))
+                cursor.execute("SELECT id FROM configuracion ORDER BY id ASC LIMIT 1")
+                fila_conf = cursor.fetchone()
+                if fila_conf and fila_conf[0] is not None:
+                    cursor.execute("""
+                        UPDATE configuracion 
+                        SET nombre_negocio=%s, ruc=%s, direccion=%s, referencia=%s, telefono=%s, mensaje_ticket=%s, tipo_cambio=%s
+                        WHERE id=%s
+                    """, (
+                        self.input_conf_nombre.value,
+                        self.input_conf_ruc.value,
+                        self.input_conf_dir.value,
+                        self.input_conf_ref.value,
+                        self.input_conf_tel.value,
+                        self.input_conf_msg.value,
+                        tc_val,
+                        fila_conf[0]
+                    ))
+                else:
+                    cursor.execute("""
+                        INSERT INTO configuracion
+                        (id, nombre_negocio, ruc, direccion, referencia, telefono, mensaje_ticket, tipo_cambio)
+                        VALUES (1, %s, %s, %s, %s, %s, %s, %s)
+                    """, (
+                        self.input_conf_nombre.value or "",
+                        self.input_conf_ruc.value or "",
+                        self.input_conf_dir.value or "",
+                        self.input_conf_ref.value or "",
+                        self.input_conf_tel.value or "",
+                        self.input_conf_msg.value or "",
+                        tc_val
+                    ))
             DataManager.recargar_configuracion()
+            self.input_conf_tc.value = DataManager.formatear_tc(DataManager.tc_actual)
             self.page.title = f"{DataManager.nombre_negocio} - Sistema de Gestión"
             if self.fn_actualizar_nombre_negocio:
                 self.fn_actualizar_nombre_negocio(DataManager.nombre_negocio)
@@ -84,10 +136,12 @@ class ConfigView(ft.Container):
         except Exception as ex: print(ex)
 
     def guardar_usuario(self, e):
+        if not self.tiene_permiso():
+            return
         if not self.input_usr_nom.value or not self.input_usr_email.value or not self.input_usr_pass.value:
             self.page.open(ft.SnackBar(ft.Text("Campos obligatorios", color=ft.colors.WHITE), bgcolor=ft.colors.RED)); return
         try:
-            hash_pass = hashlib.sha256(self.input_usr_pass.value.encode()).hexdigest()
+            hash_pass = hash_password(self.input_usr_pass.value)
             with obtener_cursor(commit=True) as cursor:
                 cursor.execute("INSERT INTO usuarios (nombre, email, password_hash, rol) VALUES (%s, %s, %s, %s)", 
                                (self.input_usr_nom.value.strip(), self.input_usr_email.value.strip(), hash_pass, self.drop_usr_rol.value))
@@ -98,6 +152,9 @@ class ConfigView(ft.Container):
             self.page.open(ft.SnackBar(ft.Text("❌ Error", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
 
     def borrar_usuario(self, id_u):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede eliminar usuarios.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            return
         try:
             with obtener_cursor(commit=True) as cursor: cursor.execute("DELETE FROM usuarios WHERE id=%s", (id_u,))
             self.page.open(ft.SnackBar(ft.Text("✅ Usuario eliminado", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
@@ -108,8 +165,6 @@ class ConfigView(ft.Container):
         if not self.input_pass_actual.value or not self.input_pass_nueva.value:
             self.page.open(ft.SnackBar(ft.Text("Rellene ambos campos", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
             return
-        hash_actual = hashlib.sha256(self.input_pass_actual.value.encode()).hexdigest()
-        hash_nueva = hashlib.sha256(self.input_pass_nueva.value.encode()).hexdigest()
         try:
             with obtener_cursor(commit=True) as cursor:
                 id_usr = getattr(self.page, 'id_usuario', None)
@@ -117,8 +172,10 @@ class ConfigView(ft.Container):
                     self.page.open(ft.SnackBar(ft.Text("⚠️ Sesión no identificada. Cierre sesión e ingrese nuevamente.", color=ft.colors.WHITE), bgcolor=ft.colors.ORANGE_800))
                     return
 
-                cursor.execute("SELECT id FROM usuarios WHERE id = %s AND password_hash = %s", (id_usr, hash_actual))
-                if cursor.fetchone():
+                cursor.execute("SELECT password_hash FROM usuarios WHERE id = %s", (id_usr,))
+                fila_pw = cursor.fetchone()
+                if fila_pw and verify_password(self.input_pass_actual.value, fila_pw[0]):
+                    hash_nueva = hash_password(self.input_pass_nueva.value)
                     cursor.execute("UPDATE usuarios SET password_hash = %s WHERE id = %s", (hash_nueva, id_usr))
                     self.page.open(ft.SnackBar(ft.Text("✅ Contraseña actualizada correctamente", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
                     self.input_pass_actual.value = ""
@@ -129,7 +186,9 @@ class ConfigView(ft.Container):
         except Exception as ex: print(ex)
 
     def generar_backup_completo(self, e):
-        if not self.tiene_permiso(): return
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede generar copias de seguridad.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            return
         try:
             self.page.open(ft.SnackBar(ft.Text("⏳ Generando respaldo completo...", color=ft.colors.BLACK), bgcolor=ft.colors.YELLOW))
             tablas_a_respaldar = [
@@ -161,10 +220,11 @@ class ConfigView(ft.Container):
                 ("configuracion", "SELECT * FROM configuracion"),
                 ("usuarios", "SELECT id, nombre, email, rol FROM usuarios")
             ]
-            os.makedirs("assets", exist_ok=True)
+            dir_assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+            os.makedirs(dir_assets, exist_ok=True)
             timestamp = ahora_local().strftime("%Y%m%d_%H%M%S")
-            nombre_archivo = f"Backup_LicorStore_{timestamp}.xlsx"
-            ruta_archivo = os.path.join("assets", nombre_archivo)
+            nombre_archivo = f"Backup_LicorStore_{timestamp}_{secrets.token_urlsafe(8)}.xlsx"
+            ruta_archivo = os.path.join(dir_assets, nombre_archivo)
             with pd.ExcelWriter(ruta_archivo, engine='openpyxl') as writer:
                 with obtener_cursor() as cursor:
                     for nombre_tabla, query in tablas_a_respaldar:
@@ -196,6 +256,19 @@ class ConfigView(ft.Container):
         self.input_conf_ref = ft.TextField(label="Referencia (Ubicación)", hint_text="Ej: Frente a la plaza / Costado del Banco", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
         self.input_conf_tel = ft.TextField(label="Teléfono", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
         self.input_conf_msg = ft.TextField(label="Mensaje final del ticket", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
+        self.input_conf_tc = ft.TextField(
+            label="Tipo de Cambio Vigente (S/)",
+            value=DataManager.formatear_tc(DataManager.tc_actual),
+            hint_text="Ej: 3.750",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            height=42,
+            dense=True,
+            text_size=13,
+            col={"sm": 12, "md": 6},
+            on_change=self.al_cambiar_tc_config_memoria,
+            on_blur=self.persistir_tc_config_rapido,
+            on_submit=self.persistir_tc_config_rapido
+        )
         
         self.tab_negocio = ft.Container(
             padding=20,
@@ -205,6 +278,7 @@ class ConfigView(ft.Container):
                 ft.ResponsiveRow([self.input_conf_nombre, self.input_conf_ruc]),
                 ft.ResponsiveRow([self.input_conf_dir, self.input_conf_ref]),
                 ft.ResponsiveRow([self.input_conf_tel, self.input_conf_msg]),
+                ft.ResponsiveRow([self.input_conf_tc]),
                 ft.ElevatedButton("Guardar Cambios", bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=self.guardar_datos_negocio)
             ], spacing=15)
         )

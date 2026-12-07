@@ -1,4 +1,5 @@
 import os
+import secrets
 import flet as ft
 import pandas as pd
 from database import obtener_cursor
@@ -1775,6 +1776,13 @@ class InventarioView(ft.Container):
             col={"sm": 12, "md": 6}
         )
 
+        def _flt_ed(val_raw) -> float:
+            try:
+                txt = str(val_raw or "").replace(",", ".").strip()
+                return float(txt) if txt else 0.0
+            except ValueError:
+                return 0.0
+
         # COSTOS DE COMPRA (4 campos base con visibilidad dinámica)
         tiene_pen = (c_u_pen > 0.0 or c_c_pen > 0.0)
         tiene_usd = (c_u_usd > 0.0 or c_c_usd > 0.0)
@@ -1793,12 +1801,80 @@ class InventarioView(ft.Container):
         ip_emp_pen = ft.TextField(label="P. Empaque (S/)", value=f"{p_emp_pen:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
         ip_emp_usd = ft.TextField(label="P. Empaque ($)", value=f"{p_emp_usd:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
 
+        lbl_util_uni_ed = ft.Text("Util Unid: S/ 0.00 (0.0%)", size=11, weight=ft.FontWeight.BOLD, color="#475569")
+        badge_util_uni_ed = ft.Container(
+            content=lbl_util_uni_ed,
+            padding=ft.padding.symmetric(horizontal=8, vertical=5),
+            bgcolor="#F1F5F9",
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=6
+        )
+        lbl_util_emp_base_ed = ft.Text("Util Emp: S/ 0.00 (0.0%)", size=11, weight=ft.FontWeight.BOLD, color="#475569")
+        badge_util_emp_base_ed = ft.Container(
+            content=lbl_util_emp_base_ed,
+            padding=ft.padding.symmetric(horizontal=8, vertical=5),
+            bgcolor="#F1F5F9",
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=6
+        )
+
         # PANEL COMPACTO DE EMPAQUES PERSONALIZADOS (al costado de los campos de Precio Base)
-        lista_empaques_ed_ui = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=105)
+        lista_empaques_ed_ui = ft.Column(spacing=4, scroll=ft.ScrollMode.AUTO, height=115)
         in_emp_nom_ed = ft.TextField(label="Nombre Empaque", hint_text="Ej: Six Pack", col={"sm": 12, "md": 4}, **self.estilo_input)
         in_emp_uni_ed = ft.TextField(label="Unids.", value="6", keyboard_type=ft.KeyboardType.NUMBER, input_filter=ft.NumbersOnlyInputFilter(), col={"sm": 4, "md": 2}, **self.estilo_input)
         in_emp_pen_ed = ft.TextField(label="Precio S/", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 4, "md": 2}, **self.estilo_input)
         in_emp_usd_ed = ft.TextField(label="Precio $", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 4, "md": 2}, **self.estilo_input)
+
+        lbl_util_nuevo_emp_ed = ft.Text("Nuevo Empaque — Util: S/ 0.00 (0.0%)", size=11, weight=ft.FontWeight.BOLD, color="#475569")
+        badge_util_nuevo_emp_ed = ft.Container(
+            content=lbl_util_nuevo_emp_ed,
+            padding=ft.padding.symmetric(horizontal=8, vertical=4),
+            bgcolor="#F1F5F9",
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=6
+        )
+
+        def _obtener_costos_unitarios_ed() -> tuple[float, float, float, int]:
+            tc_ed = float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
+            prod_ref = DataManager.productos_por_id.get(int(id_prod), prod)
+            unids_caja_ref = max(1, int(prod_ref.get("unidades_por_caja", 1) or 1))
+            cu_s = _flt_ed(ic_u_pen.value)
+            cu_d = _flt_ed(ic_u_usd.value)
+            cc_s = _flt_ed(ic_c_pen.value)
+            cc_d = _flt_ed(ic_c_usd.value)
+            if cu_s <= 0 and cc_s > 0 and unids_caja_ref > 1:
+                cu_s = cc_s / unids_caja_ref
+            if cu_d <= 0 and cc_d > 0 and unids_caja_ref > 1:
+                cu_d = cc_d / unids_caja_ref
+            costo_u_en_pen = cu_s if cu_s > 0 else (round(cu_d * tc_ed, 4) if cu_d > 0 else 0.0)
+            costo_u_en_usd = cu_d if cu_d > 0 else (round(cu_s / tc_ed, 4) if (cu_s > 0 and tc_ed > 0) else 0.0)
+            return costo_u_en_pen, costo_u_en_usd, tc_ed, unids_caja_ref
+
+        def _evaluar_utilidad_margen_ed(pv_s: float, costo_s: float, pv_d: float, costo_d: float, prefijo: str = "") -> tuple[str, str, str, str]:
+            partes = []
+            hay_perdida = False
+            if pv_s > 0 and costo_s > 0:
+                util_s = pv_s - costo_s
+                marg_s = (util_s / costo_s) * 100.0
+                sig_u = "+" if util_s >= 0 else ""
+                sig_m = "+" if marg_s >= 0 else ""
+                partes.append(f"S/ {sig_u}{util_s:.2f} ({sig_m}{marg_s:.1f}%)")
+                if util_s < 0:
+                    hay_perdida = True
+            if pv_d > 0 and costo_d > 0:
+                util_d = pv_d - costo_d
+                marg_d = (util_d / costo_d) * 100.0
+                sig_ud = "+" if util_d >= 0 else ""
+                sig_md = "+" if marg_d >= 0 else ""
+                partes.append(f"$ {sig_ud}{util_d:.2f} ({sig_md}{marg_d:.1f}%)")
+                if util_d < 0:
+                    hay_perdida = True
+            if not partes:
+                return f"{prefijo}S/ 0.00 (0.0%)", "#475569", "#F1F5F9", "#CBD5E1"
+            txt_final = f"{prefijo}" + " | ".join(partes)
+            if hay_perdida:
+                return txt_final, ft.colors.RED_700, "#FEE2E2", ft.colors.RED_400
+            return txt_final, "#065F46", "#DCFCE7", "#10B981"
 
         def renderizar_empaques_ed():
             lista_empaques_ed_ui.controls.clear()
@@ -1810,8 +1886,17 @@ class InventarioView(ft.Container):
                 )
                 return
 
+            costo_u_pen_ref, costo_u_usd_ref, _, _ = _obtener_costos_unitarios_ed()
             for pe in empaques_act:
                 pe_id = pe["id"]
+                unids_pe = max(1, int(pe.get("unidades_contenidas", 1) or 1))
+                pv_pe_s = float(pe.get("precio_venta_soles", 0.0) or 0.0)
+                pv_pe_d = float(pe.get("precio_venta_dolares", 0.0) or 0.0)
+                costo_pe_s = costo_u_pen_ref * unids_pe
+                costo_pe_d = costo_u_usd_ref * unids_pe
+                txt_m_pe, col_m_pe, bg_m_pe, brd_m_pe = _evaluar_utilidad_margen_ed(
+                    pv_pe_s, costo_pe_s, pv_pe_d, costo_pe_d, prefijo="Util: "
+                )
                 lista_empaques_ed_ui.controls.append(
                     ft.Container(
                         padding=ft.padding.symmetric(horizontal=8, vertical=4),
@@ -1820,19 +1905,21 @@ class InventarioView(ft.Container):
                         border_radius=6,
                         content=ft.Row([
                             ft.Icon(ft.icons.INVENTORY_2_OUTLINED, size=15, color="#059669"),
-                            ft.Text(
-                                f"{pe['nombre_empaque']} (x{pe['unidades_contenidas']} uds)",
-                                size=12,
-                                weight=ft.FontWeight.BOLD,
-                                color="#0F172A",
-                                expand=True
-                            ),
-                            ft.Text(
-                                f"S/ {pe['precio_venta_soles']:.2f} | $ {pe['precio_venta_dolares']:.2f}",
-                                size=12,
-                                weight=ft.FontWeight.W_600,
-                                color="#059669"
-                            ),
+                            ft.Column([
+                                ft.Text(
+                                    f"{pe['nombre_empaque']} (x{unids_pe} uds) — S/ {pv_pe_s:.2f} | $ {pv_pe_d:.2f}",
+                                    size=11,
+                                    weight=ft.FontWeight.BOLD,
+                                    color="#0F172A"
+                                ),
+                                ft.Container(
+                                    padding=ft.padding.symmetric(horizontal=6, vertical=2),
+                                    bgcolor=bg_m_pe,
+                                    border=ft.border.all(1, brd_m_pe),
+                                    border_radius=4,
+                                    content=ft.Text(txt_m_pe, size=10, weight=ft.FontWeight.BOLD, color=col_m_pe)
+                                )
+                            ], spacing=2, expand=True, tight=True),
                             ft.IconButton(
                                 icon=ft.icons.DELETE_OUTLINE,
                                 icon_color=ft.colors.RED_600,
@@ -1846,6 +1933,62 @@ class InventarioView(ft.Container):
                         ], spacing=6)
                     )
                 )
+
+        def recalcular_margenes_edicion(ev=None, actualizar_ui_modal: bool = True):
+            costo_u_pen_ref, costo_u_usd_ref, tc_ed, unids_caja_ref = _obtener_costos_unitarios_ed()
+
+            # 1. Precio por Unidad
+            txt_u, col_u, bg_u, brd_u = _evaluar_utilidad_margen_ed(
+                _flt_ed(ip_u_pen.value), costo_u_pen_ref,
+                _flt_ed(ip_u_usd.value), costo_u_usd_ref,
+                prefijo="Util Unid: "
+            )
+            lbl_util_uni_ed.value = txt_u
+            lbl_util_uni_ed.color = col_u
+            badge_util_uni_ed.bgcolor = bg_u
+            badge_util_uni_ed.border = ft.border.all(1, brd_u)
+
+            # 2. Precio Empaque Base
+            cc_s = _flt_ed(ic_c_pen.value)
+            cc_d = _flt_ed(ic_c_usd.value)
+            costo_emp_s = cc_s if cc_s > 0 else (round(cc_d * tc_ed, 4) if cc_d > 0 else (costo_u_pen_ref * unids_caja_ref))
+            costo_emp_d = cc_d if cc_d > 0 else (round(cc_s / tc_ed, 4) if (cc_s > 0 and tc_ed > 0) else (costo_u_usd_ref * unids_caja_ref))
+            txt_eb, col_eb, bg_eb, brd_eb = _evaluar_utilidad_margen_ed(
+                _flt_ed(ip_emp_pen.value), costo_emp_s,
+                _flt_ed(ip_emp_usd.value), costo_emp_d,
+                prefijo="Util Emp: "
+            )
+            lbl_util_emp_base_ed.value = txt_eb
+            lbl_util_emp_base_ed.color = col_eb
+            badge_util_emp_base_ed.bgcolor = bg_eb
+            badge_util_emp_base_ed.border = ft.border.all(1, brd_eb)
+
+            # 3. Formulario de Nuevo Empaque en este modal (costo_unitario * unidades_contenidas)
+            uni_nuevo_str = (in_emp_uni_ed.value or "").strip()
+            unids_nuevo = int(uni_nuevo_str) if (uni_nuevo_str.isdigit() and int(uni_nuevo_str) > 0) else 0
+            costo_ne_s = costo_u_pen_ref * unids_nuevo if unids_nuevo > 0 else 0.0
+            costo_ne_d = costo_u_usd_ref * unids_nuevo if unids_nuevo > 0 else 0.0
+            txt_ne, col_ne, bg_ne, brd_ne = _evaluar_utilidad_margen_ed(
+                _flt_ed(in_emp_pen_ed.value), costo_ne_s,
+                _flt_ed(in_emp_usd_ed.value), costo_ne_d,
+                prefijo=f"Nuevo Empaque (x{unids_nuevo}) — Util: " if unids_nuevo > 0 else "Nuevo Empaque — Util: "
+            )
+            lbl_util_nuevo_emp_ed.value = txt_ne
+            lbl_util_nuevo_emp_ed.color = col_ne
+            badge_util_nuevo_emp_ed.bgcolor = bg_ne
+            badge_util_nuevo_emp_ed.border = ft.border.all(1, brd_ne)
+
+            # 4. Empaques dinámicos existentes en producto_empaques
+            renderizar_empaques_ed()
+            if actualizar_ui_modal and self.page:
+                self.page.update()
+
+        for ctrl_ed_calc in (
+            ic_u_pen, ic_u_usd, ic_c_pen, ic_c_usd,
+            ip_u_pen, ip_u_usd, ip_emp_pen, ip_emp_usd,
+            in_emp_uni_ed, in_emp_pen_ed, in_emp_usd_ed
+        ):
+            ctrl_ed_calc.on_change = recalcular_margenes_edicion
 
         def agregar_empaque_ed_bd(ev):
             nom_e = (in_emp_nom_ed.value or "").strip()
@@ -1876,7 +2019,7 @@ class InventarioView(ft.Container):
                 in_emp_pen_ed.value = "0.00"
                 in_emp_usd_ed.value = "0.00"
                 self._notificar_actualizacion_cache_pos()
-                renderizar_empaques_ed()
+                recalcular_margenes_edicion(actualizar_ui_modal=False)
                 self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
                 self.mostrar_mensaje(f"✅ Empaque '{nom_e}' añadido.", ft.colors.GREEN)
             except Exception as ex:
@@ -1887,13 +2030,13 @@ class InventarioView(ft.Container):
                 with obtener_cursor(commit=True) as cursor:
                     cursor.execute("DELETE FROM producto_empaques WHERE id = %s", (id_empaque,))
                 self._notificar_actualizacion_cache_pos()
-                renderizar_empaques_ed()
+                recalcular_margenes_edicion(actualizar_ui_modal=False)
                 self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
                 self.mostrar_mensaje("🗑️ Empaque eliminado.", ft.colors.ORANGE_800)
             except Exception as ex:
                 self.mostrar_mensaje(f"❌ Error al eliminar empaque: {ex}", ft.colors.RED)
 
-        renderizar_empaques_ed()
+        recalcular_margenes_edicion(actualizar_ui_modal=False)
 
         panel_precios_base_ed = ft.Container(
             col={"sm": 12, "md": 5},
@@ -1902,10 +2045,15 @@ class InventarioView(ft.Container):
             border=ft.border.all(1, "#E2E8F0"),
             border_radius=10,
             content=ft.Column([
-                ft.Text("Precios Base (Unidad y Empaque)", size=12, weight=ft.FontWeight.BOLD, color="#0F172A"),
+                ft.Row([
+                    ft.Text("Precios Base (Unidad y Empaque)", size=12, weight=ft.FontWeight.BOLD, color="#0F172A", expand=True),
+                    ft.Text(f"TC: {DataManager.formatear_tc(DataManager.tc_actual)}", size=11, weight=ft.FontWeight.W_600, color="#2563EB")
+                ]),
                 ft.ResponsiveRow([ip_u_pen, ip_u_usd]),
-                ft.ResponsiveRow([ip_emp_pen, ip_emp_usd])
-            ], spacing=8, tight=True)
+                badge_util_uni_ed,
+                ft.ResponsiveRow([ip_emp_pen, ip_emp_usd]),
+                badge_util_emp_base_ed
+            ], spacing=6, tight=True)
         )
 
         panel_empaques_extra_ed = ft.Container(
@@ -1934,13 +2082,10 @@ class InventarioView(ft.Container):
                         on_click=agregar_empaque_ed_bd
                     )
                 ], spacing=6),
+                badge_util_nuevo_emp_ed,
                 lista_empaques_ed_ui
-            ], spacing=8, tight=True)
+            ], spacing=6, tight=True)
         )
-
-        def _flt_ed(val_raw) -> float:
-            txt = str(val_raw or "").replace(",", ".").strip()
-            return float(txt) if txt else 0.0
 
         def guardar_edicion(e):
             try:
@@ -2110,9 +2255,13 @@ class InventarioView(ft.Container):
                     ORDER BY id_producto ASC
                 """)
                 df = pd.DataFrame(cursor.fetchall(), columns=[col[0] for col in cursor.description])
-            ruta = os.path.join("assets", "Inventario_LicorStore.xlsx")
+            dir_assets = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
+            os.makedirs(dir_assets, exist_ok=True)
+            timestamp = ahora_local().strftime("%Y%m%d_%H%M%S")
+            nombre_archivo = f"Inventario_LicorStore_{timestamp}_{secrets.token_urlsafe(8)}.xlsx"
+            ruta = os.path.join(dir_assets, nombre_archivo)
             df.to_excel(ruta, index=False)
-            self.page.launch_url("/Inventario_LicorStore.xlsx", web_window_name="_blank")
+            self.page.launch_url(f"/{nombre_archivo}", web_window_name="_blank")
         except Exception as ex:
             self.mostrar_mensaje(f"❌ Error: {ex}", ft.colors.RED)
 

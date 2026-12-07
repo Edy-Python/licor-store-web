@@ -1,4 +1,5 @@
 import os
+import secrets
 import datetime
 import textwrap
 from fpdf import FPDF
@@ -502,11 +503,12 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
             pdf.cell(76, 4, txt=str(c_msg_emp).strip(), ln=True, align='C')
 
         dir_base = os.path.dirname(os.path.abspath(__file__))
-        ruta_pdf = os.path.join(dir_base, "assets", f"{codigo_ticket}.pdf")
+        nombre_pdf = f"{codigo_ticket}_{secrets.token_urlsafe(8)}.pdf"
+        ruta_pdf = os.path.join(dir_base, "assets", nombre_pdf)
         os.makedirs(os.path.dirname(ruta_pdf), exist_ok=True)
         pdf.output(ruta_pdf)
 
-        page.launch_url(f"/{codigo_ticket}.pdf", web_window_name="_blank") 
+        page.launch_url(f"/{nombre_pdf}", web_window_name="_blank") 
         page.open(ft.SnackBar(ft.Text("✅ ¡PDF generado! Se abrió en una pestaña nueva.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.GREEN, duration=6000))
 
     except Exception as e:
@@ -637,7 +639,7 @@ def exportar_recibo_abono_pdf(page: ft.Page, id_pago):
             pdf.cell(70, 4.5, txt=str(c_msg_emp).strip(), ln=True, align='C')
 
         dir_base = os.path.dirname(os.path.abspath(__file__))
-        nom_arch = f"recibo_abono_{p_id}.pdf"
+        nom_arch = f"recibo_abono_{p_id}_{secrets.token_urlsafe(8)}.pdf"
         ruta_pdf = os.path.join(dir_base, "assets", nom_arch)
         os.makedirs(os.path.dirname(ruta_pdf), exist_ok=True)
         pdf.output(ruta_pdf)
@@ -763,7 +765,7 @@ def exportar_cierre_turno_pdf(page: ft.Page, id_cierre):
             pdf.cell(70, 4.5, txt=str(c_msg_emp).strip(), ln=True, align='C')
 
         dir_base = os.path.dirname(os.path.abspath(__file__))
-        nom_arch = f"cierre_turno_{c_id}.pdf"
+        nom_arch = f"cierre_turno_{c_id}_{secrets.token_urlsafe(8)}.pdf"
         ruta_pdf = os.path.join(dir_base, "assets", nom_arch)
         os.makedirs(os.path.dirname(ruta_pdf), exist_ok=True)
         pdf.output(ruta_pdf)
@@ -1028,11 +1030,12 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
             pdf.cell(76, 4, txt=str(c_msg_emp).strip(), ln=True, align='C')
 
         dir_base = os.path.dirname(os.path.abspath(__file__))
-        ruta_pdf = os.path.join(dir_base, "assets", f"{codigo_proforma}.pdf")
+        nombre_pdf = f"{codigo_proforma}_{secrets.token_urlsafe(8)}.pdf"
+        ruta_pdf = os.path.join(dir_base, "assets", nombre_pdf)
         os.makedirs(os.path.dirname(ruta_pdf), exist_ok=True)
         pdf.output(ruta_pdf)
 
-        page.launch_url(f"/{codigo_proforma}.pdf", web_window_name="_blank")
+        page.launch_url(f"/{nombre_pdf}", web_window_name="_blank")
         page.open(ft.SnackBar(ft.Text("✅ ¡Proforma generada en PDF! Se abrió en una pestaña nueva.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.GREEN, duration=6000))
 
     except Exception as e:
@@ -1298,7 +1301,7 @@ def generar_ticket_proforma_compra(page: ft.Page, items: list, moneda: str = "PE
             pdf.cell(70, 3.8, txt=linea_l, ln=True, align='R')
 
         dir_base = os.path.dirname(os.path.abspath(__file__))
-        nombre_pdf = f"Proforma_Compra_{dt_now.strftime('%Y%m%d_%H%M%S')}.pdf"
+        nombre_pdf = f"Proforma_Compra_{dt_now.strftime('%Y%m%d_%H%M%S')}_{secrets.token_urlsafe(8)}.pdf"
         ruta_pdf = os.path.join(dir_base, "assets", nombre_pdf)
         os.makedirs(os.path.dirname(ruta_pdf), exist_ok=True)
         pdf.output(ruta_pdf)

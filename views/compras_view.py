@@ -1,3 +1,5 @@
+import datetime
+import re
 import flet as ft
 from database import obtener_cursor
 from pdf_generator import generar_ticket_proforma_compra
@@ -73,6 +75,7 @@ class ComprasView(ft.Container):
             label="Proveedor",
             hint_text="Selecciona un proveedor...",
             options=[],
+            on_change=self.al_cambiar_proveedor,
             col={"sm": 12, "md": 4, "lg": 3},
             **self.estilo_input
         )
@@ -91,8 +94,15 @@ class ComprasView(ft.Container):
         )
 
         self.input_num_comp = ft.TextField(
-            label="Número de Comprobante",
-            hint_text="Ej: F001-000125",
+            label="Número de Comprobante *",
+            hint_text="Ej: F001-0001",
+            col={"sm": 12, "md": 4, "lg": 2},
+            **self.estilo_input
+        )
+
+        self.dropdown_almacen_compra = ft.Dropdown(
+            label="Almacén Destino",
+            options=[],
             col={"sm": 12, "md": 4, "lg": 2},
             **self.estilo_input
         )
@@ -104,17 +114,17 @@ class ComprasView(ft.Container):
                 ft.dropdown.Option("CREDITO")
             ],
             value="PAGADO",
-            col={"sm": 12, "md": 6, "lg": 2},
+            col={"sm": 6, "md": 4, "lg": 1},
             **self.estilo_input
         )
 
         self.radio_moneda = ft.RadioGroup(
-            value="PEN",
+            value="USD",
             on_change=self.cambiar_moneda_compra,
             content=ft.Row([
                 ft.Radio(value="PEN", label="Soles (S/)", fill_color="#059669"),
                 ft.Radio(value="USD", label="Dólares ($)", fill_color="#2563EB"),
-            ], spacing=10, tight=True)
+            ], spacing=8, tight=True)
         )
 
         self.contenedor_moneda = ft.Container(
@@ -122,13 +132,25 @@ class ComprasView(ft.Container):
                 ft.Icon(ft.icons.CURRENCY_EXCHANGE, size=18, color="#2563EB"),
                 ft.Text("Moneda:", size=12, weight=ft.FontWeight.BOLD, color="#334155"),
                 self.radio_moneda
-            ], spacing=6, alignment=ft.MainAxisAlignment.START),
-            padding=ft.padding.symmetric(horizontal=10, vertical=2),
+            ], spacing=4, alignment=ft.MainAxisAlignment.START),
+            padding=ft.padding.symmetric(horizontal=8, vertical=2),
             border=ft.border.all(1, "#CBD5E1"),
             border_radius=8,
             bgcolor="#F8FAFC",
             height=42,
-            col={"sm": 12, "md": 6, "lg": 3}
+            col={"sm": 12, "md": 5, "lg": 3}
+        )
+
+        self.input_tc_compra = ft.TextField(
+            label="Tipo Cambio (S/)",
+            value=DataManager.formatear_tc(DataManager.tc_actual),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            text_align=ft.TextAlign.RIGHT,
+            on_change=self.al_cambiar_tc_compra_memoria,
+            on_blur=self.persistir_tc_compra,
+            on_submit=self.persistir_tc_compra,
+            col={"sm": 6, "md": 3, "lg": 2},
+            **self.estilo_input
         )
 
         # ── 2. Buscador Manual de Productos (CERO Dropdowns para productos) ──
@@ -173,31 +195,43 @@ class ComprasView(ft.Container):
             height=150
         )
 
-        # ── 3. Campos Matemáticos "Por Caja" ──
+        # ── 3. Selector de Modalidad (Por Empaque vs Por Unidad) y Campos Matemáticos ──
+        self.dd_modalidad_ingreso = ft.Dropdown(
+            label="Modalidad de Ingreso",
+            options=[
+                ft.dropdown.Option(key="Por Empaque", text="📦 Por Empaque (Caja / Pack)"),
+                ft.dropdown.Option(key="Por Unidad", text="🍾 Por Unidad Suelta")
+            ],
+            value="Por Empaque",
+            on_change=self.cambiar_modalidad_ingreso_compra,
+            col={"sm": 12, "md": 3, "lg": 3},
+            **self.estilo_input
+        )
+
         self.input_cant_cajas = ft.TextField(
-            label="Cantidad de Cajas",
+            label="Cantidad de Empaques",
             value="1",
             keyboard_type=ft.KeyboardType.NUMBER,
             input_filter=ft.NumbersOnlyInputFilter(),
             text_align=ft.TextAlign.CENTER,
             on_change=self.calcular_costeo_tiempo_real,
-            col={"sm": 12, "md": 3, "lg": 3},
+            col={"sm": 6, "md": 2, "lg": 2},
             **self.estilo_input
         )
 
         self.input_unid_por_caja = ft.TextField(
-            label="Unidades por Caja",
+            label="Unidades por Empaque",
             value="12",
             keyboard_type=ft.KeyboardType.NUMBER,
             input_filter=ft.NumbersOnlyInputFilter(),
             text_align=ft.TextAlign.CENTER,
             on_change=self.calcular_costeo_tiempo_real,
-            col={"sm": 12, "md": 3, "lg": 3},
+            col={"sm": 6, "md": 2, "lg": 2},
             **self.estilo_input
         )
 
         self.input_precio_caja = ft.TextField(
-            label="Precio Total de la Caja (S/)",
+            label="Costo por Empaque ($)",
             hint_text="0.00",
             keyboard_type=ft.KeyboardType.NUMBER,
             text_align=ft.TextAlign.RIGHT,
@@ -215,38 +249,55 @@ class ComprasView(ft.Container):
                 shape=ft.RoundedRectangleBorder(radius=8)
             ),
             height=42,
-            col={"sm": 12, "md": 3, "lg": 3},
+            col={"sm": 12, "md": 2, "lg": 2},
             on_click=self.agregar_item_a_lista
         )
 
         self.input_total_unidades = ft.TextField(
-            label="Total Unidades Ingresadas",
+            label="Total Unidades a Ingresar",
             value="12",
             read_only=True,
             text_align=ft.TextAlign.CENTER,
             bgcolor="#F8FAFC",
-            col={"sm": 12, "md": 4, "lg": 4},
+            col={"sm": 12, "md": 3, "lg": 3},
             **self.estilo_input
         )
 
         self.input_costo_unitario = ft.TextField(
-            label="Costo Unitario Exacto (S/)",
+            label="Costo Unitario Exacto ($)",
             value="0.0000",
             read_only=True,
             text_align=ft.TextAlign.RIGHT,
             bgcolor="#ECFDF5",
-            col={"sm": 12, "md": 4, "lg": 4},
+            col={"sm": 12, "md": 3, "lg": 3},
             **self.estilo_input
         )
 
         self.input_total_compra = ft.TextField(
-            label="Total del Lote (S/)",
+            label="Total del Lote ($)",
             value="0.00",
             read_only=True,
             text_align=ft.TextAlign.RIGHT,
             bgcolor="#EFF6FF",
-            col={"sm": 12, "md": 4, "lg": 4},
+            col={"sm": 12, "md": 3, "lg": 3},
             **self.estilo_input
+        )
+
+        self.lbl_utilidad_uni_compra = ft.Text(
+            "Util. Unid: S/ 0.00 (0.0%)",
+            size=12,
+            weight=ft.FontWeight.BOLD,
+            color="#475569"
+        )
+        self.badge_utilidad_uni_compra = ft.Container(
+            content=self.lbl_utilidad_uni_compra,
+            padding=ft.padding.symmetric(horizontal=10, vertical=8),
+            bgcolor="#F1F5F9",
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=8,
+            height=42,
+            alignment=ft.alignment.center,
+            col={"sm": 12, "md": 3, "lg": 3}
         )
 
         # ── 4. Tabla de Ítems en Lista de Compra / Borrador Actual ──
@@ -370,25 +421,68 @@ class ComprasView(ft.Container):
         # ── 7. MODAL INTELIGENTE: "Nuevo Producto + Ingreso Inicial" (3 Bloques) ──
         self._construir_modal_nuevo_producto()
 
-        # ── 8. Tabla de Historial Reciente de Lotes y Compras ──
+        # ── 8. Tabla de Historial Agrupado de Compras (1 fila por operación) + Modal Ver Detalle ──
         self.tabla_lotes_recientes = ft.DataTable(
             column_spacing=18,
             heading_row_color="#F1F5F9",
             border_radius=10,
             border=ft.border.all(1, "#E2E8F0"),
             columns=[
-                ft.DataColumn(ft.Text("ID Lote", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Fecha", weight=ft.FontWeight.BOLD, color="#475569")),
                 ft.DataColumn(ft.Text("Comprobante", weight=ft.FontWeight.BOLD, color="#475569")),
                 ft.DataColumn(ft.Text("Proveedor", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Producto", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Cajas x Unid.", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Total Unid.", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Costo Unit.", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Total Compra", weight=ft.FontWeight.BOLD, color="#475569")),
-                ft.DataColumn(ft.Text("Estado Pago", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Almacén", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Cant. Ítems", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Moneda", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Total", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD, color="#475569")),
             ],
             rows=[]
         )
+
+        self.lbl_resumen_detalle_compra = ft.Text("", size=12, weight=ft.FontWeight.BOLD, color="#1E293B")
+        self.tabla_items_detalle_compra = ft.DataTable(
+            column_spacing=16,
+            heading_row_color="#F8FAFC",
+            border_radius=8,
+            border=ft.border.all(1, "#E2E8F0"),
+            columns=[
+                ft.DataColumn(ft.Text("Producto", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Modalidad / Cant.", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Total Uds.", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Costo Emp./Unid.", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Costo Unit.", weight=ft.FontWeight.BOLD, color="#475569")),
+                ft.DataColumn(ft.Text("Subtotal", weight=ft.FontWeight.BOLD, color="#475569")),
+            ],
+            rows=[]
+        )
+        self.dialogo_detalle_compra = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.icons.RECEIPT_LONG_ROUNDED, color="#2563EB", size=24),
+                ft.Text("Detalle de Operación de Compra", weight=ft.FontWeight.BOLD, size=17)
+            ], spacing=8),
+            content=ft.Container(
+                width=780,
+                content=ft.Column([
+                    ft.Container(
+                        padding=10,
+                        bgcolor="#F8FAFC",
+                        border_radius=8,
+                        border=ft.border.all(1, "#CBD5E1"),
+                        content=self.lbl_resumen_detalle_compra
+                    ),
+                    ft.Container(
+                        height=300,
+                        content=ft.Column([self.tabla_items_detalle_compra], scroll=ft.ScrollMode.AUTO)
+                    )
+                ], spacing=10, tight=True)
+            ),
+            actions=[
+                ft.TextButton("Cerrar", on_click=lambda _: self.cerrar_detalle_compra())
+            ]
+        )
+        if self.dialogo_detalle_compra not in self.page.overlay:
+            self.page.overlay.append(self.dialogo_detalle_compra)
 
         # ── 9. Estructura Visual Principal ──
         self.card_formulario = ft.Container(
@@ -402,22 +496,25 @@ class ComprasView(ft.Container):
                     ft.Row([self.btn_nuevo_producto, self.btn_nuevo_proveedor, self.btn_refrescar], spacing=8, wrap=True)
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, wrap=True),
                 ft.Divider(color="#E2E8F0", height=16),
-                ft.Text("1. Datos del Comprobante, Proveedor y Moneda:", size=12, weight=ft.FontWeight.BOLD, color="#475569"),
+                ft.Text("1. Datos del Comprobante, Proveedor, Almacén y Moneda:", size=12, weight=ft.FontWeight.BOLD, color="#475569"),
                 ft.ResponsiveRow([
                     self.dropdown_proveedor,
                     self.dropdown_tipo_comp,
                     self.input_num_comp,
+                    self.dropdown_almacen_compra,
                     self.dropdown_estado_pago,
-                    self.contenedor_moneda
+                    self.contenedor_moneda,
+                    self.input_tc_compra
                 ]),
                 ft.Divider(color="#E2E8F0", height=12),
-                ft.Text("2. Buscador Manual de Producto y Costeo Por Caja:", size=12, weight=ft.FontWeight.BOLD, color="#475569"),
+                ft.Text("2. Buscador Manual de Producto y Modalidad de Ingreso (Por Empaque o Por Unidad):", size=12, weight=ft.FontWeight.BOLD, color="#475569"),
                 ft.ResponsiveRow([
                     self.input_buscar_producto,
                     self.badge_producto_sel
                 ]),
                 self.lista_resultados_prod,
                 ft.ResponsiveRow([
+                    self.dd_modalidad_ingreso,
                     self.input_cant_cajas,
                     self.input_unid_por_caja,
                     self.input_precio_caja,
@@ -426,7 +523,8 @@ class ComprasView(ft.Container):
                 ft.ResponsiveRow([
                     self.input_total_unidades,
                     self.input_costo_unitario,
-                    self.input_total_compra
+                    self.input_total_compra,
+                    self.badge_utilidad_uni_compra
                 ]),
                 self.contenedor_borrador,
                 ft.Row([
@@ -447,7 +545,7 @@ class ComprasView(ft.Container):
             content=ft.Column([
                 ft.Row([
                     ft.Icon(ft.icons.RECEIPT_LONG_ROUNDED, color="#059669", size=24),
-                    ft.Text("Últimos Lotes e Ingresos Registrados", size=16, weight=ft.FontWeight.W_700, color="#1E293B")
+                    ft.Text("Historial de Compras e Ingresos Registrados", size=16, weight=ft.FontWeight.W_700, color="#1E293B")
                 ], spacing=10),
                 ft.Divider(color="#E2E8F0", height=14),
                 ft.Container(
@@ -552,19 +650,26 @@ class ComprasView(ft.Container):
         self.bloque_np_grupo_surtido = ft.Row(
             [self.in_np_grupo_surtido, self.dd_np_grupos_existentes],
             spacing=6,
-            col={"sm": 12, "md": 5}
+            col={"sm": 12, "md": 4}
         )
 
         self.dd_np_almacen = ft.Dropdown(
-            label="Almacén Destino del Ingreso",
+            label="Almacén Destino",
             options=[],
-            col={"sm": 12, "md": 3},
+            col={"sm": 6, "md": 2},
+            **self.estilo_input
+        )
+
+        self.in_np_num_comp = ft.TextField(
+            label="N° Comprobante *",
+            hint_text="Ej: F001-0001",
+            col={"sm": 6, "md": 2},
             **self.estilo_input
         )
 
         # Bloque B — Modalidad de Compra y Cálculo Automático de Costos
         self.radio_np_moneda = ft.RadioGroup(
-            value="PEN",
+            value="USD",
             on_change=self.cambiar_moneda_o_modalidad_np,
             content=ft.Row([
                 ft.Radio(value="PEN", label="Soles (S/)", fill_color="#059669"),
@@ -599,10 +704,12 @@ class ComprasView(ft.Container):
 
         self.in_np_tc = ft.TextField(
             label="Tipo Cambio (S/)",
-            value="3.75",
+            value=DataManager.formatear_tc(DataManager.tc_actual),
             keyboard_type=ft.KeyboardType.NUMBER,
             text_align=ft.TextAlign.RIGHT,
-            on_change=self.calcular_costos_nuevo_producto,
+            on_change=self.al_cambiar_tc_modal_np_memoria,
+            on_blur=self.persistir_tc_modal_np,
+            on_submit=self.persistir_tc_modal_np,
             col={"sm": 4, "md": 3},
             **self.estilo_input
         )
@@ -772,9 +879,9 @@ class ComprasView(ft.Container):
                         border_radius=10,
                         border=ft.border.all(1, "#E2E8F0"),
                         content=ft.Column([
-                            ft.Text("Bloque A — Identidad del Producto y Almacén Destino", size=13, weight=ft.FontWeight.BOLD, color="#1E293B"),
+                            ft.Text("Bloque A — Identidad del Producto, Almacén y Comprobante", size=13, weight=ft.FontWeight.BOLD, color="#1E293B"),
                             ft.ResponsiveRow([self.in_np_nombre, self.in_np_codigo, self.in_np_presentacion]),
-                            ft.ResponsiveRow([self.bloque_np_categoria, self.bloque_np_grupo_surtido, self.dd_np_almacen])
+                            ft.ResponsiveRow([self.bloque_np_categoria, self.bloque_np_grupo_surtido, self.dd_np_almacen, self.in_np_num_comp])
                         ], spacing=10, tight=True)
                     ),
                     # Bloque B
@@ -883,10 +990,12 @@ class ComprasView(ft.Container):
         self.in_np_nueva_cat.value = ""
         self.fila_np_nueva_cat.visible = False
 
-        self.radio_np_moneda.value = self.radio_moneda.value or "PEN"
-        tc_def = float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
-        s_tc_def = f"{tc_def:.3f}"
-        self.in_np_tc.value = s_tc_def[:-1] if s_tc_def.endswith("0") else s_tc_def
+        self.radio_np_moneda.value = self.radio_moneda.value or "USD"
+        self.in_np_tc.value = DataManager.formatear_tc(DataManager.tc_actual)
+        comp_actual = (self.input_num_comp.value or "").strip()
+        if not comp_actual and self.dropdown_proveedor.value:
+            comp_actual = self._obtener_siguiente_comprobante_proveedor(self.dropdown_proveedor.value)
+        self.in_np_num_comp.value = comp_actual
         self.dd_np_modalidad.value = "Por Empaque"
         self.in_np_nom_empaque.value = "Caja"
         self.in_np_cant_empaques.value = "1"
@@ -1023,8 +1132,11 @@ class ComprasView(ft.Container):
             costo_uni_base = self._parse_float_seguro(self.ro_np_costo_uni_calc.value)
 
         if es_usd:
-            tc_np = self._parse_float_seguro(self.in_np_tc.value)
-            if tc_np <= 0:
+            tc_np_mem = DataManager.parsear_tc_valido(self.in_np_tc.value)
+            if tc_np_mem is not None:
+                DataManager.tc_actual = tc_np_mem
+                tc_np = tc_np_mem
+            else:
                 tc_np = float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
             costo_uni_pen = round(costo_uni_base * tc_np, 4)
         else:
@@ -1138,6 +1250,17 @@ class ComprasView(ft.Container):
         p_caja_pen = 0.00 if es_usd else pventa_emp
         p_caja_usd = pventa_emp if es_usd else 0.00
 
+        if total_unidades > 0:
+            num_comp_np_val = (self.in_np_num_comp.value or self.input_num_comp.value or "").strip()
+            if not num_comp_np_val:
+                self.mostrar_mensaje("⚠️ El Número de Comprobante es obligatorio para registrar el ingreso inicial.", ft.colors.RED)
+                try:
+                    self.in_np_num_comp.focus()
+                    self.page.update()
+                except Exception:
+                    pass
+                return
+
         self.btn_guardar_np.disabled = True
         self.btn_guardar_np.text = "Guardando..."
         self.page.update()
@@ -1197,19 +1320,20 @@ class ComprasView(ft.Container):
                             id_prov = cursor.lastrowid
 
                     tipo_comp = self.dropdown_tipo_comp.value or "Nota de Compra"
-                    num_comp = (self.input_num_comp.value or "").strip() or f"INI-{id_nuevo_prod}"
+                    num_comp = (self.in_np_num_comp.value or self.input_num_comp.value or "").strip()
                     est_pago = self.dropdown_estado_pago.value or "PAGADO"
+                    moneda_np = "USD" if es_usd else "PEN"
 
                     cursor.execute("""
                         INSERT INTO compras
-                        (id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra)
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                    """, (id_prov, dt_now, tipo_comp, num_comp, est_pago, inversion_total))
+                        (id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra, moneda, almacen_destino)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    """, (id_prov, dt_now, tipo_comp, num_comp, est_pago, inversion_total, moneda_np, nom_almacen_sel))
                     id_compra = cursor.lastrowid
 
-                    cajas_lote = cant_empaques if es_por_empaque else 1
-                    unids_x_caja_lote = unids_por_empaque if es_por_empaque else total_unidades
-                    precio_caja_lote = costo_empaque if es_por_empaque else inversion_total
+                    cajas_lote = cant_empaques if es_por_empaque else total_unidades
+                    unids_x_caja_lote = unids_por_empaque if es_por_empaque else 1
+                    precio_caja_lote = costo_empaque if es_por_empaque else costo_unitario
 
                     cursor.execute("""
                         INSERT INTO lotes_ingreso
@@ -1247,6 +1371,8 @@ class ComprasView(ft.Container):
             DataManager.recargar_categorias()
 
             self.cargar_catalogos()
+            if total_unidades > 0:
+                self.input_num_comp.value = self._obtener_siguiente_comprobante_proveedor(self.dropdown_proveedor.value)
             self.cargar_lotes_recientes()
             if self.fn_recargar_inventario:
                 self.fn_recargar_inventario()
@@ -1260,7 +1386,9 @@ class ComprasView(ft.Container):
                     "pres": prod_mem["presentacion"],
                     "stock": prod_mem["stock"],
                     "c_caja_pen": prod_mem["costo_caja_pen"],
-                    "c_caja_usd": prod_mem["costo_caja_usd"]
+                    "c_caja_usd": prod_mem["costo_caja_usd"],
+                    "c_uni_pen": prod_mem["costo_uni_pen"],
+                    "c_uni_usd": prod_mem["costo_uni_usd"]
                 })
 
             if total_unidades > 0:
@@ -1283,39 +1411,139 @@ class ComprasView(ft.Container):
             self.btn_guardar_np.text = "Guardar Producto y Registrar Ingreso"
             self.page.update()
 
-    # ── CAMBIO DE MONEDA Y CÁLCULO EN TIEMPO REAL POR CAJA ──
+    # ── CAMBIO DE MONEDA, TIPO DE CAMBIO Y MODALIDAD (POR EMPAQUE VS POR UNIDAD) ──
     def simbolo_moneda(self) -> str:
         return "$" if self.radio_moneda.value == "USD" else "S/"
 
-    def cambiar_moneda_compra(self, e=None):
+    def al_cambiar_tc_compra_memoria(self, e=None):
+        """En on_change: actualiza DataManager.tc_actual al instante y programa guardado con debounce (~0.6 s)."""
+        tc_val = DataManager.programar_guardado_tc(self.input_tc_compra.value)
+        if tc_val is not None:
+            self.in_np_tc.value = DataManager.formatear_tc(tc_val)
+        self.calcular_costeo_tiempo_real()
+
+    def al_cambiar_tc_modal_np_memoria(self, e=None):
+        """En on_change del modal Nuevo Producto: actualiza DataManager.tc_actual y programa guardado con debounce (~0.6 s)."""
+        tc_val = DataManager.programar_guardado_tc(self.in_np_tc.value)
+        if tc_val is not None:
+            self.input_tc_compra.value = DataManager.formatear_tc(tc_val)
+        self.calcular_costos_nuevo_producto()
+
+    def persistir_tc_compra(self, e=None):
+        """Persiste de inmediato en MySQL en on_blur / on_submit cancelando cualquier timer pendiente."""
+        guardado = DataManager.guardar_tipo_cambio(self.input_tc_compra.value)
+        tc_final = guardado if guardado is not None else float(DataManager.tc_actual)
+        tc_str = DataManager.formatear_tc(tc_final)
+        self.input_tc_compra.value = tc_str
+        self.in_np_tc.value = tc_str
+        self.calcular_costeo_tiempo_real()
+
+    def persistir_tc_modal_np(self, e=None):
+        """Persiste de inmediato en MySQL desde Nuevo Producto en on_blur / on_submit cancelando timer pendiente."""
+        guardado = DataManager.guardar_tipo_cambio(self.in_np_tc.value)
+        tc_final = guardado if guardado is not None else float(DataManager.tc_actual)
+        tc_str = DataManager.formatear_tc(tc_final)
+        self.in_np_tc.value = tc_str
+        self.input_tc_compra.value = tc_str
+        self.calcular_costos_nuevo_producto()
+
+    def cambiar_modalidad_ingreso_compra(self, e=None, actualizar_pagina: bool = True):
+        es_por_unidad = (self.dd_modalidad_ingreso.value == "Por Unidad")
         simb = self.simbolo_moneda()
-        self.input_precio_caja.label = f"Precio Total de la Caja ({simb})"
+        self.input_unid_por_caja.visible = not es_por_unidad
+        if es_por_unidad:
+            self.input_cant_cajas.label = "Cantidad de Unidades"
+            self.input_precio_caja.label = f"Costo por Unidad ({simb})"
+            self.input_cant_cajas.col = {"sm": 6, "md": 3, "lg": 3}
+            self.input_precio_caja.col = {"sm": 6, "md": 4, "lg": 4}
+        else:
+            self.input_cant_cajas.label = "Cantidad de Empaques"
+            self.input_precio_caja.label = f"Costo por Empaque ({simb})"
+            self.input_cant_cajas.col = {"sm": 6, "md": 2, "lg": 2}
+            self.input_precio_caja.col = {"sm": 12, "md": 3, "lg": 3}
+        if self.producto_seleccionado:
+            es_usd = (self.radio_moneda.value == "USD")
+            if es_por_unidad:
+                sug_u = self.producto_seleccionado.get("c_uni_usd", 0.0) if es_usd else self.producto_seleccionado.get("c_uni_pen", 0.0)
+                self.input_precio_caja.value = f"{sug_u:.2f}" if sug_u > 0 else ""
+            else:
+                sug_c = self.producto_seleccionado.get("c_caja_usd", 0.0) if es_usd else self.producto_seleccionado.get("c_caja_pen", 0.0)
+                self.input_precio_caja.value = f"{sug_c:.2f}" if sug_c > 0 else ""
+        self.calcular_costeo_tiempo_real(actualizar_pagina=actualizar_pagina)
+
+    def cambiar_moneda_compra(self, e=None, actualizar_pagina: bool = True):
+        simb = self.simbolo_moneda()
+        es_por_unidad = (self.dd_modalidad_ingreso.value == "Por Unidad")
+        self.input_precio_caja.label = f"Costo por Unidad ({simb})" if es_por_unidad else f"Costo por Empaque ({simb})"
         self.input_costo_unitario.label = f"Costo Unitario Exacto ({simb})"
         self.input_total_compra.label = f"Total del Lote ({simb})"
         self.renderizar_tabla_borrador()
-        self.calcular_costeo_tiempo_real()
+        self.calcular_costeo_tiempo_real(actualizar_pagina=actualizar_pagina)
 
-    def calcular_costeo_tiempo_real(self, e=None):
+    def calcular_costeo_tiempo_real(self, e=None, actualizar_pagina: bool = True):
         try:
-            cajas_str = self.input_cant_cajas.value.strip() if self.input_cant_cajas.value else "0"
+            es_por_unidad = (self.dd_modalidad_ingreso.value == "Por Unidad")
+            cant_str = self.input_cant_cajas.value.strip() if self.input_cant_cajas.value else "0"
             unid_str = self.input_unid_por_caja.value.strip() if self.input_unid_por_caja.value else "0"
             precio_str = self.input_precio_caja.value.replace(",", ".").strip() if self.input_precio_caja.value else "0"
 
-            cajas = int(cajas_str) if cajas_str.isdigit() else 0
-            unidades_x_caja = int(unid_str) if unid_str.isdigit() else 0
+            cantidad_base = int(cant_str) if cant_str.isdigit() else 0
+            unidades_x_caja = 1 if es_por_unidad else (int(unid_str) if unid_str.isdigit() else 0)
             try:
-                precio_caja = float(precio_str) if precio_str else 0.0
+                precio_ingresado = float(precio_str) if precio_str else 0.0
             except ValueError:
-                precio_caja = 0.0
+                precio_ingresado = 0.0
 
-            total_unidades = cajas * unidades_x_caja
-            costo_unitario = (precio_caja / unidades_x_caja) if unidades_x_caja > 0 else 0.0
-            total_lote = cajas * precio_caja
+            if es_por_unidad:
+                total_unidades = cantidad_base
+                costo_unitario = precio_ingresado
+                total_lote = cantidad_base * precio_ingresado
+            else:
+                total_unidades = cantidad_base * unidades_x_caja
+                costo_unitario = (precio_ingresado / unidades_x_caja) if unidades_x_caja > 0 else 0.0
+                total_lote = cantidad_base * precio_ingresado
 
             self.input_total_unidades.value = str(total_unidades)
             self.input_costo_unitario.value = f"{costo_unitario:.4f}"
             self.input_total_compra.value = f"{total_lote:.2f}"
-            self.page.update()
+
+            # Utilidad unitaria en tiempo real en Soles (S/) usando TC en caché cuando la compra está en USD
+            tc_uso = DataManager.parsear_tc_valido(self.input_tc_compra.value) or float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
+            costo_uni_pen = round(costo_unitario * tc_uso, 4) if (self.radio_moneda.value == "USD") else costo_unitario
+            pv_uni_pen = 0.0
+            if self.producto_seleccionado:
+                prod_mem = DataManager.productos_por_id.get(int(self.producto_seleccionado["id"]), {})
+                pv_uni_pen = float(prod_mem.get("precio_uni_pen", 0.0) or 0.0)
+                if pv_uni_pen <= 0 and float(prod_mem.get("precio_uni_usd", 0.0) or 0.0) > 0:
+                    pv_uni_pen = round(float(prod_mem["precio_uni_usd"]) * tc_uso, 2)
+
+            if costo_uni_pen > 0 and pv_uni_pen > 0:
+                util_u_s = pv_uni_pen - costo_uni_pen
+                margen_u_s = (util_u_s / costo_uni_pen) * 100.0
+                sig_u = "+" if util_u_s >= 0 else ""
+                sig_m = "+" if margen_u_s >= 0 else ""
+                self.lbl_utilidad_uni_compra.value = f"Util. Unid: S/ {sig_u}{util_u_s:.2f} ({sig_m}{margen_u_s:.1f}%)"
+                if util_u_s >= 0:
+                    self.lbl_utilidad_uni_compra.color = "#065F46"
+                    self.badge_utilidad_uni_compra.bgcolor = "#DCFCE7"
+                    self.badge_utilidad_uni_compra.border = ft.border.all(1, "#10B981")
+                else:
+                    self.lbl_utilidad_uni_compra.color = ft.colors.RED_700
+                    self.badge_utilidad_uni_compra.bgcolor = "#FEE2E2"
+                    self.badge_utilidad_uni_compra.border = ft.border.all(1, ft.colors.RED_400)
+            elif costo_uni_pen > 0:
+                self.lbl_utilidad_uni_compra.value = f"Costo S/: {costo_uni_pen:.2f} (Sin P. Venta)"
+                self.lbl_utilidad_uni_compra.color = "#475569"
+                self.badge_utilidad_uni_compra.bgcolor = "#F1F5F9"
+                self.badge_utilidad_uni_compra.border = ft.border.all(1, "#CBD5E1")
+            else:
+                self.lbl_utilidad_uni_compra.value = "Util. Unid: S/ 0.00 (0.0%)"
+                self.lbl_utilidad_uni_compra.color = "#475569"
+                self.badge_utilidad_uni_compra.bgcolor = "#F1F5F9"
+                self.badge_utilidad_uni_compra.border = ft.border.all(1, "#CBD5E1")
+
+            if actualizar_pagina and self.page:
+                self.page.update()
         except Exception as ex:
             print(f"Error en cálculo de costeo: {ex}")
 
@@ -1331,6 +1559,7 @@ class ComprasView(ft.Container):
             ft.Icon(ft.icons.INVENTORY_2_OUTLINED, size=18, color="#64748B"),
             ft.Text("Ningún producto seleccionado", size=12, weight=ft.FontWeight.BOLD, color="#64748B")
         ], spacing=8)
+        self.calcular_costeo_tiempo_real(actualizar_pagina=False)
         self.page.update()
 
     def buscar_producto_dinamico(self, e):
@@ -1361,7 +1590,9 @@ class ComprasView(ft.Container):
                         "pres": p["presentacion"],
                         "stock": st_val,
                         "c_caja_pen": c_pen,
-                        "c_caja_usd": c_usd
+                        "c_caja_usd": c_usd,
+                        "c_uni_pen": p["costo_uni_pen"],
+                        "c_uni_usd": p["costo_uni_usd"]
                     }
                     self.lista_resultados_prod.controls.append(
                         ft.ListTile(
@@ -1422,10 +1653,14 @@ class ComprasView(ft.Container):
         ], spacing=8)
 
         if not self.input_precio_caja.value:
-            sug = prod_dict["c_caja_usd"] if self.radio_moneda.value == "USD" else prod_dict["c_caja_pen"]
+            es_usd = (self.radio_moneda.value == "USD")
+            if self.dd_modalidad_ingreso.value == "Por Unidad":
+                sug = prod_dict.get("c_uni_usd", 0.0) if es_usd else prod_dict.get("c_uni_pen", 0.0)
+            else:
+                sug = prod_dict.get("c_caja_usd", 0.0) if es_usd else prod_dict.get("c_caja_pen", 0.0)
             if sug > 0:
                 self.input_precio_caja.value = f"{sug:.2f}"
-                self.calcular_costeo_tiempo_real()
+        self.calcular_costeo_tiempo_real(actualizar_pagina=False)
 
         self.page.update()
 
@@ -1435,50 +1670,67 @@ class ComprasView(ft.Container):
             self.mostrar_mensaje("⚠️ Busca y selecciona un producto primero.", ft.colors.RED)
             return None
 
-        cajas_str = self.input_cant_cajas.value.strip() if self.input_cant_cajas.value else "0"
+        es_por_unidad = (self.dd_modalidad_ingreso.value == "Por Unidad")
+        cant_str = self.input_cant_cajas.value.strip() if self.input_cant_cajas.value else "0"
         unid_str = self.input_unid_por_caja.value.strip() if self.input_unid_por_caja.value else "0"
         precio_str = self.input_precio_caja.value.replace(",", ".").strip() if self.input_precio_caja.value else ""
 
-        if not cajas_str.isdigit() or int(cajas_str) <= 0:
-            self.mostrar_mensaje("⚠️ La cantidad de cajas debe ser mayor a 0.", ft.colors.RED)
+        if not cant_str.isdigit() or int(cant_str) <= 0:
+            lbl_err = "unidades" if es_por_unidad else "empaques"
+            self.mostrar_mensaje(f"⚠️ La cantidad de {lbl_err} debe ser mayor a 0.", ft.colors.RED)
             return None
-        if not unid_str.isdigit() or int(unid_str) <= 0:
-            self.mostrar_mensaje("⚠️ Las unidades por caja deben ser mayores a 0.", ft.colors.RED)
+        if not es_por_unidad and (not unid_str.isdigit() or int(unid_str) <= 0):
+            self.mostrar_mensaje("⚠️ Las unidades por empaque deben ser mayores a 0.", ft.colors.RED)
             return None
 
         try:
-            precio_caja = float(precio_str)
-            if precio_caja <= 0:
+            precio_ingresado = float(precio_str)
+            if precio_ingresado <= 0:
                 raise ValueError()
         except ValueError:
-            self.mostrar_mensaje("⚠️ Ingresa un Precio Total de la Caja válido mayor a 0.", ft.colors.RED)
+            lbl_p = "Costo por Unidad" if es_por_unidad else "Costo por Empaque"
+            self.mostrar_mensaje(f"⚠️ Ingresa un {lbl_p} válido mayor a 0.", ft.colors.RED)
             return None
-
-        cajas = int(cajas_str)
-        unid_x_caja = int(unid_str)
-        total_unidades = cajas * unid_x_caja
-        costo_unitario = precio_caja / unid_x_caja
-        subtotal = cajas * precio_caja
 
         id_prod_sel = int(self.producto_seleccionado["id"])
         prod_mem = DataManager.productos_por_id.get(id_prod_sel, {})
-        empaque_exacto = ""
-        for pe in prod_mem.get("empaques", []):
-            if int(pe.get("unidades_contenidas", 0)) == unid_x_caja:
-                empaque_exacto = f"{pe['nombre_empaque']} x{unid_x_caja}"
-                break
-        if not empaque_exacto:
-            empaque_exacto = "Unidad" if unid_x_caja == 1 else f"Caja x{unid_x_caja}"
+
+        if es_por_unidad:
+            cant_unidades = int(cant_str)
+            cajas = cant_unidades
+            unid_x_caja = 1
+            total_unidades = cant_unidades
+            costo_unitario = precio_ingresado
+            precio_caja_ref = precio_ingresado
+            subtotal = cant_unidades * costo_unitario
+            empaque_exacto = "Unidad"
+            modalidad_item = "Por Unidad"
+        else:
+            cajas = int(cant_str)
+            unid_x_caja = int(unid_str)
+            total_unidades = cajas * unid_x_caja
+            costo_unitario = precio_ingresado / unid_x_caja
+            precio_caja_ref = precio_ingresado
+            subtotal = cajas * precio_ingresado
+            empaque_exacto = ""
+            for pe in prod_mem.get("empaques", []):
+                if int(pe.get("unidades_contenidas", 0)) == unid_x_caja:
+                    empaque_exacto = f"{pe['nombre_empaque']} x{unid_x_caja}"
+                    break
+            if not empaque_exacto:
+                empaque_exacto = "Unidad" if unid_x_caja == 1 else f"Caja x{unid_x_caja}"
+            modalidad_item = "Por Empaque"
 
         return {
             "id_producto": id_prod_sel,
             "nombre": self.producto_seleccionado["nombre"],
             "pres": self.producto_seleccionado["pres"],
+            "modalidad": modalidad_item,
             "empaque": empaque_exacto,
             "cantidad_cajas": cajas,
             "unidades_por_caja": unid_x_caja,
             "cantidad_total_unidades": total_unidades,
-            "precio_compra_caja": precio_caja,
+            "precio_compra_caja": precio_caja_ref,
             "costo_unitario": costo_unitario,
             "subtotal": subtotal
         }
@@ -1522,7 +1774,7 @@ class ComprasView(ft.Container):
                 ft.DataRow(cells=[
                     ft.DataCell(ft.Text(f"#{it['id_producto']}", weight=ft.FontWeight.BOLD)),
                     ft.DataCell(ft.Text(f"{it['nombre']} ({it['pres']})", size=12)),
-                    ft.DataCell(ft.Text(f"{it['cantidad_cajas']} x {it['unidades_por_caja']}", size=12)),
+                    ft.DataCell(ft.Text(f"{it['cantidad_total_unidades']} Unid." if it.get("modalidad") == "Por Unidad" else f"{it['cantidad_cajas']} x {it['unidades_por_caja']}", size=12)),
                     ft.DataCell(ft.Text(f"{it['cantidad_total_unidades']} uds", size=12, weight=ft.FontWeight.BOLD, color="#2563EB")),
                     ft.DataCell(ft.Text(f"{simb} {it['precio_compra_caja']:.2f}", size=12)),
                     ft.DataCell(ft.Text(f"{simb} {it['costo_unitario']:.4f}", size=12, weight=ft.FontWeight.BOLD)),
@@ -1569,7 +1821,7 @@ class ComprasView(ft.Container):
         if not items:
             return
 
-        moneda_elegida = self.radio_moneda.value or "PEN"
+        moneda_elegida = self.radio_moneda.value or "USD"
         usuario_actual = self._obtener_usuario_sesion_activa()
         generar_ticket_proforma_compra(
             self.page,
@@ -1578,11 +1830,47 @@ class ComprasView(ft.Container):
             usuario_actual=usuario_actual
         )
 
-    # ── CARGA DE PROVEEDORES E HISTORIAL ──
+    # ── CORRELATIVO +1 POR PROVEEDOR, CARGA DE PROVEEDORES E HISTORIAL AGRUPADO ──
+    def _obtener_siguiente_comprobante_proveedor(self, id_prov) -> str:
+        """
+        Obtiene el último comprobante del proveedor ordenando por PK descendente (ORDER BY id DESC LIMIT 1).
+        Si termina en dígitos, suma +1 preservando prefijo y ceros a la izquierda; si no, retorna ''.
+        """
+        if not id_prov or not str(id_prov).isdigit():
+            return ""
+        try:
+            with obtener_cursor() as cursor:
+                cursor.execute(
+                    "SELECT numero_comprobante FROM compras WHERE id_proveedor = %s ORDER BY id DESC LIMIT 1",
+                    (int(id_prov),)
+                )
+                fila = cursor.fetchone()
+            if not fila or not fila[0]:
+                return ""
+            ult = str(fila[0]).strip()
+            m = re.match(r"^(.*?)(\d+)$", ult)
+            if not m:
+                return ""
+            prefijo, digitos = m.group(1), m.group(2)
+            return f"{prefijo}{str(int(digitos) + 1).zfill(len(digitos))}"
+        except Exception:
+            return ""
+
+    def al_cambiar_proveedor(self, e=None):
+        self.input_num_comp.value = self._obtener_siguiente_comprobante_proveedor(self.dropdown_proveedor.value)
+        if self.page:
+            self.page.update()
+
     def iniciar(self):
+        DataManager.flush_tc_pendiente()
+        tc_str = DataManager.formatear_tc(DataManager.tc_actual)
+        self.input_tc_compra.value = tc_str
+        self.in_np_tc.value = tc_str
+        if not self.radio_moneda.value:
+            self.radio_moneda.value = "USD"
         self.cargar_catalogos()
         self.cargar_lotes_recientes()
-        self.calcular_costeo_tiempo_real()
+        self.cambiar_moneda_compra(actualizar_pagina=False)
         self.page.update()
 
     def cargar_catalogos(self):
@@ -1600,68 +1888,192 @@ class ComprasView(ft.Container):
             ]
             if proveedores_db and not self.dropdown_proveedor.value:
                 self.dropdown_proveedor.value = str(proveedores_db[0][0])
+                self.input_num_comp.value = self._obtener_siguiente_comprobante_proveedor(self.dropdown_proveedor.value)
+            elif not proveedores_db:
+                self.input_num_comp.value = ""
+
+            DataManager.recargar_almacenes()
+            almacenes = DataManager.almacenes
+            self.dropdown_almacen_compra.options = [
+                ft.dropdown.Option(key=str(a["id"]), text=a["nombre"])
+                for a in almacenes
+            ]
+            if almacenes and not self.dropdown_almacen_compra.value:
+                id_def = next((str(a["id"]) for a in almacenes if "principal" in a["nombre"].lower()), str(almacenes[0]["id"]))
+                self.dropdown_almacen_compra.value = id_def
         except Exception as ex:
             print(f"Error cargando proveedores: {ex}")
+
+    def _formatear_fecha_compra_dmy(self, val_fecha) -> str:
+        if isinstance(val_fecha, datetime.datetime):
+            return val_fecha.strftime("%d/%m/%Y")
+        if isinstance(val_fecha, datetime.date):
+            return val_fecha.strftime("%d/%m/%Y")
+        s = str(val_fecha or "").strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+            try:
+                return datetime.datetime.strptime(s[:19] if " " in fmt else s[:10], fmt).strftime("%d/%m/%Y")
+            except Exception:
+                pass
+        return s[:10] if s else "-"
+
+    def cerrar_detalle_compra(self):
+        self.dialogo_detalle_compra.open = False
+        self.page.update()
+
+    def abrir_detalle_compra(self, id_compra: int):
+        try:
+            with obtener_cursor() as cursor:
+                cursor.execute("""
+                    SELECT c.id,
+                           c.fecha_compra,
+                           c.tipo_comprobante,
+                           c.numero_comprobante,
+                           COALESCE(pr.razon_social, 'Proveedor'),
+                           COALESCE(NULLIF(c.almacen_destino, ''), 'Almacén Principal'),
+                           COALESCE(NULLIF(c.moneda, ''), 'USD'),
+                           c.total_compra,
+                           c.estado_pago
+                    FROM compras c
+                    LEFT JOIN proveedores pr ON c.id_proveedor = pr.id
+                    WHERE c.id = %s
+                """, (int(id_compra),))
+                cab = cursor.fetchone()
+                if not cab:
+                    return
+
+                cursor.execute("""
+                    SELECT p.nombre,
+                           p.presentacion,
+                           l.cantidad_cajas,
+                           l.unidades_por_caja,
+                           l.cantidad_total_unidades,
+                           l.precio_compra_caja,
+                           l.costo_unitario
+                    FROM lotes_ingreso l
+                    JOIN productos p ON l.id_producto = p.id_producto
+                    WHERE l.id_compra = %s
+                    ORDER BY l.id ASC
+                """, (int(id_compra),))
+                detalles = cursor.fetchall()
+
+            _, f_comp, t_comp, n_comp, nom_prov, alm_dest, mon_c, tot_comp, est_pago = cab
+            es_usd_c = (str(mon_c).upper() == "USD")
+            simb_c = "$" if es_usd_c else "S/"
+            fecha_dmy = self._formatear_fecha_compra_dmy(f_comp)
+
+            self.lbl_resumen_detalle_compra.value = (
+                f"Fecha: {fecha_dmy}  |  {t_comp}: {n_comp or '-'}  |  Proveedor: {nom_prov}\n"
+                f"Almacén: {alm_dest}  |  Moneda: {mon_c} ({simb_c})  |  Estado: {est_pago}  |  Total: {simb_c} {float(tot_comp or 0):.2f}"
+            )
+
+            filas_det = []
+            for d in detalles:
+                nom_p, pres_p, c_cajas, u_caja, tot_u, p_caja, c_unit = d
+                c_cajas_i = int(c_cajas or 0)
+                u_caja_i = int(u_caja or 1)
+                tot_u_i = int(tot_u or 0)
+                p_caja_f = float(p_caja or 0.0)
+                c_unit_f = float(c_unit or 0.0)
+                sub_f = round(c_cajas_i * p_caja_f, 2) if p_caja_f > 0 else round(tot_u_i * c_unit_f, 2)
+                desc_mod = f"{tot_u_i} Unidad(es)" if u_caja_i <= 1 else f"{c_cajas_i} Empaque(s) x {u_caja_i} uds"
+
+                filas_det.append(
+                    ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(f"{nom_p} ({pres_p})", size=12, weight=ft.FontWeight.W_600)),
+                        ft.DataCell(ft.Text(desc_mod, size=12)),
+                        ft.DataCell(ft.Text(f"{tot_u_i} uds", size=12, weight=ft.FontWeight.BOLD, color="#2563EB")),
+                        ft.DataCell(ft.Text(f"{simb_c} {p_caja_f:.2f}", size=12)),
+                        ft.DataCell(ft.Text(f"{simb_c} {c_unit_f:.4f}", size=12, weight=ft.FontWeight.BOLD)),
+                        ft.DataCell(ft.Text(f"{simb_c} {sub_f:.2f}", size=12, weight=ft.FontWeight.BOLD, color="#059669")),
+                    ])
+                )
+            self.tabla_items_detalle_compra.rows = filas_det
+            self.dialogo_detalle_compra.open = True
+            self.page.update()
+        except Exception as ex:
+            self.mostrar_mensaje(f"❌ Error abriendo detalle de compra: {ex}", ft.colors.RED)
 
     def cargar_lotes_recientes(self):
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("""
-                    SELECT l.id,
+                    SELECT c.id,
+                           c.fecha_compra,
                            c.tipo_comprobante,
                            c.numero_comprobante,
                            COALESCE(pr.razon_social, 'Proveedor') AS proveedor,
-                           p.nombre,
-                           p.presentacion,
-                           l.cantidad_cajas,
-                           l.unidades_por_caja,
-                           l.cantidad_total_unidades,
-                           l.costo_unitario,
+                           COALESCE(NULLIF(c.almacen_destino, ''), 'Almacén Principal') AS almacen,
+                           COUNT(l.id) AS cant_items,
+                           COALESCE(SUM(l.cantidad_total_unidades), 0) AS total_unidades,
+                           COALESCE(NULLIF(c.moneda, ''), 'USD') AS moneda,
                            c.total_compra,
                            c.estado_pago
-                    FROM lotes_ingreso l
-                    JOIN compras c ON l.id_compra = c.id
+                    FROM compras c
                     LEFT JOIN proveedores pr ON c.id_proveedor = pr.id
-                    JOIN productos p ON l.id_producto = p.id_producto
-                    ORDER BY l.id DESC
-                    LIMIT 25
+                    LEFT JOIN lotes_ingreso l ON l.id_compra = c.id
+                    GROUP BY c.id, c.fecha_compra, c.tipo_comprobante, c.numero_comprobante,
+                             pr.razon_social, c.almacen_destino, c.moneda, c.total_compra, c.estado_pago
+                    ORDER BY c.id DESC
+                    LIMIT 30
                 """)
                 filas = cursor.fetchall()
 
             nuevas_filas = []
             for f in filas:
-                (id_lote, t_comp, n_comp, nom_prov, nom_prod, pres_prod,
-                 c_cajas, u_caja, tot_unid, c_unit, tot_comp, est_pago) = f
+                (id_comp, f_comp, t_comp, n_comp, nom_prov, alm_dest,
+                 cant_items, tot_unids, mon_comp, tot_comp, est_pago) = f
 
-                es_pagado = str(est_pago).upper() == "PAGADO"
-                badge_pago = ft.Container(
-                    content=ft.Text(str(est_pago), size=11, weight=ft.FontWeight.BOLD, color="#065F46" if es_pagado else "#92400E"),
-                    bgcolor="#D1FAE5" if es_pagado else "#FEF3C7",
-                    padding=ft.padding.symmetric(horizontal=8, vertical=4),
-                    border_radius=10
+                mon_up = str(mon_comp or "USD").upper()
+                simb_f = "$" if mon_up == "USD" else "S/"
+                fecha_dmy = self._formatear_fecha_compra_dmy(f_comp)
+                btn_detalle = ft.OutlinedButton(
+                    content=ft.Row([
+                        ft.Icon(ft.icons.VISIBILITY_OUTLINED, size=15, color="#2563EB"),
+                        ft.Text("Ver Detalle", size=12, weight=ft.FontWeight.W_600, color="#2563EB")
+                    ], spacing=4, tight=True),
+                    height=32,
+                    style=ft.ButtonStyle(
+                        side=ft.BorderSide(1, "#93C5FD"),
+                        shape=ft.RoundedRectangleBorder(radius=6),
+                        padding=ft.padding.symmetric(horizontal=10, vertical=4)
+                    ),
+                    on_click=lambda _, ic=int(id_comp): self.abrir_detalle_compra(ic)
                 )
 
                 nuevas_filas.append(
                     ft.DataRow(cells=[
-                        ft.DataCell(ft.Text(f"#{id_lote}", weight=ft.FontWeight.BOLD)),
-                        ft.DataCell(ft.Text(f"{t_comp}: {n_comp or '-'}", size=12)),
+                        ft.DataCell(ft.Text(fecha_dmy, size=12, weight=ft.FontWeight.W_600)),
+                        ft.DataCell(ft.Text(f"{t_comp}: {n_comp or '-'}", size=12, weight=ft.FontWeight.BOLD)),
                         ft.DataCell(ft.Text(str(nom_prov), size=12)),
-                        ft.DataCell(ft.Text(f"{nom_prod} ({pres_prod})", size=12)),
-                        ft.DataCell(ft.Text(f"{c_cajas} x {u_caja}", size=12)),
-                        ft.DataCell(ft.Text(str(tot_unid), size=12, weight=ft.FontWeight.BOLD, color="#2563EB")),
-                        ft.DataCell(ft.Text(f"{float(c_unit or 0):.2f}", size=12, weight=ft.FontWeight.BOLD)),
-                        ft.DataCell(ft.Text(f"{float(tot_comp or 0):.2f}", size=12)),
-                        ft.DataCell(badge_pago)
+                        ft.DataCell(ft.Text(str(alm_dest), size=12)),
+                        ft.DataCell(ft.Text(f"{int(cant_items or 0)} ítem(s) ({int(tot_unids or 0)} uds)", size=12, color="#2563EB", weight=ft.FontWeight.W_600)),
+                        ft.DataCell(ft.Text(f"{mon_up} ({simb_f})", size=12, weight=ft.FontWeight.BOLD)),
+                        ft.DataCell(ft.Text(f"{simb_f} {float(tot_comp or 0):.2f}", size=12, weight=ft.FontWeight.BOLD, color="#059669")),
+                        ft.DataCell(btn_detalle)
                     ])
                 )
             self.tabla_lotes_recientes.rows = nuevas_filas
         except Exception as ex:
-            print(f"Error cargando lotes recientes: {ex}")
+            print(f"Error cargando historial agrupado de compras: {ex}")
 
-    # ── REGISTRO TRANSACCIONAL DE COMPRA, LOTE Y STOCK (MULTIMONEDA POR CAJA) ──
+    # ── REGISTRO TRANSACCIONAL DE COMPRA, LOTE Y STOCK (POR EMPAQUE O POR UNIDAD) ──
     def registrar_compra(self, e):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.mostrar_mensaje("Acceso denegado: Solo el administrador puede registrar compras.", ft.colors.RED)
+            return
         if not self.dropdown_proveedor.value:
             self.mostrar_mensaje("⚠️ Selecciona un proveedor.", ft.colors.RED)
+            return
+
+        numero_comprobante = (self.input_num_comp.value or "").strip()
+        if not numero_comprobante:
+            self.mostrar_mensaje("⚠️ El Número de Comprobante es obligatorio para registrar el ingreso.", ft.colors.RED)
+            try:
+                self.input_num_comp.focus()
+                self.page.update()
+            except Exception:
+                pass
             return
 
         items_a_registrar = self._obtener_items_para_operacion()
@@ -1670,13 +2082,22 @@ class ComprasView(ft.Container):
 
         id_proveedor = int(self.dropdown_proveedor.value)
         tipo_comprobante = self.dropdown_tipo_comp.value or "Factura"
-        numero_comprobante = self.input_num_comp.value.strip() if self.input_num_comp.value else ""
         estado_pago = self.dropdown_estado_pago.value or "PAGADO"
         es_usd = (self.radio_moneda.value == "USD")
+        moneda_compra = "USD" if es_usd else "PEN"
         simb = self.simbolo_moneda()
         total_compra = sum(it["subtotal"] for it in items_a_registrar)
         total_unidades_global = sum(it["cantidad_total_unidades"] for it in items_a_registrar)
         dt_compra = ahora_local()
+
+        id_almacen_sel = int(self.dropdown_almacen_compra.value) if (self.dropdown_almacen_compra.value and str(self.dropdown_almacen_compra.value).isdigit()) else 1
+        nom_almacen_sel = "Almacén Principal"
+        id_alm_principal = 1
+        for a in DataManager.almacenes:
+            if "principal" in a["nombre"].lower():
+                id_alm_principal = a["id"]
+            if a["id"] == id_almacen_sel:
+                nom_almacen_sel = a["nombre"]
 
         self.btn_registrar_compra.disabled = True
         self.btn_registrar_compra.text = "Registrando..."
@@ -1686,9 +2107,9 @@ class ComprasView(ft.Container):
             with obtener_cursor(commit=True) as cursor:
                 cursor.execute(
                     """INSERT INTO compras
-                       (id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra)
-                       VALUES (%s, %s, %s, %s, %s, %s)""",
-                    (id_proveedor, dt_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra)
+                       (id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra, moneda, almacen_destino)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (id_proveedor, dt_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra, moneda_compra, nom_almacen_sel)
                 )
                 id_compra = cursor.lastrowid
 
@@ -1710,27 +2131,79 @@ class ComprasView(ft.Container):
                         )
                     )
 
-                    if es_usd:
-                        cursor.execute(
-                            """UPDATE productos
-                               SET stock = stock + %s,
-                                   costo_uni_usd = %s,
-                                   costo_caja_usd = %s,
-                                   costo_uni_pen = 0.00,
-                                   costo_caja_pen = 0.00
-                               WHERE id_producto = %s""",
-                            (it["cantidad_total_unidades"], it["costo_unitario"], it["precio_compra_caja"], it["id_producto"])
-                        )
+                    es_item_unidad = (it.get("modalidad") == "Por Unidad" or int(it["unidades_por_caja"]) == 1 and it.get("empaque") == "Unidad")
+                    if es_item_unidad:
+                        # Modo Por Unidad: suma directo las unidades al stock y actualiza costo unitario SIN pisar costo_caja
+                        if es_usd:
+                            cursor.execute(
+                                """UPDATE productos
+                                   SET stock = stock + %s,
+                                       costo_uni_usd = %s,
+                                       costo_uni_pen = 0.00
+                                   WHERE id_producto = %s""",
+                                (it["cantidad_total_unidades"], it["costo_unitario"], it["id_producto"])
+                            )
+                        else:
+                            cursor.execute(
+                                """UPDATE productos
+                                   SET stock = stock + %s,
+                                       costo_uni_pen = %s,
+                                       costo_uni_usd = 0.00
+                                   WHERE id_producto = %s""",
+                                (it["cantidad_total_unidades"], it["costo_unitario"], it["id_producto"])
+                            )
                     else:
+                        if es_usd:
+                            cursor.execute(
+                                """UPDATE productos
+                                   SET stock = stock + %s,
+                                       costo_uni_usd = %s,
+                                       costo_caja_usd = %s,
+                                       costo_uni_pen = 0.00,
+                                       costo_caja_pen = 0.00
+                                   WHERE id_producto = %s""",
+                                (it["cantidad_total_unidades"], it["costo_unitario"], it["precio_compra_caja"], it["id_producto"])
+                            )
+                        else:
+                            cursor.execute(
+                                """UPDATE productos
+                                   SET stock = stock + %s,
+                                       costo_uni_pen = %s,
+                                       costo_caja_pen = %s,
+                                       costo_uni_usd = 0.00,
+                                       costo_caja_usd = 0.00
+                                   WHERE id_producto = %s""",
+                                (it["cantidad_total_unidades"], it["costo_unitario"], it["precio_compra_caja"], it["id_producto"])
+                            )
+
+                    cursor.execute(
+                        """INSERT INTO historial_ingresos
+                           (id_producto, cantidad, destino, comentarios, fecha_ingreso)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        (
+                            it["id_producto"],
+                            it["cantidad_total_unidades"],
+                            nom_almacen_sel,
+                            f"{tipo_comprobante} {numero_comprobante} ({it.get('modalidad', 'Por Empaque')})",
+                            dt_compra
+                        )
+                    )
+
+                    if id_almacen_sel != id_alm_principal:
                         cursor.execute(
-                            """UPDATE productos
-                               SET stock = stock + %s,
-                                   costo_uni_pen = %s,
-                                   costo_caja_pen = %s,
-                                   costo_uni_usd = 0.00,
-                                   costo_caja_usd = 0.00
-                               WHERE id_producto = %s""",
-                            (it["cantidad_total_unidades"], it["costo_unitario"], it["precio_compra_caja"], it["id_producto"])
+                            """INSERT INTO traslados
+                               (codigo_lote, id_producto, id_almacen_origen, id_almacen_destino, cantidad, estado, observacion, fecha_salida, fecha_recepcion)
+                               VALUES (%s, %s, %s, %s, %s, 'RECIBIDO', %s, %s, %s)""",
+                            (
+                                f"COMP-{id_compra}",
+                                it["id_producto"],
+                                0,
+                                id_almacen_sel,
+                                it["cantidad_total_unidades"],
+                                f"Ingreso por compra {numero_comprobante} en {nom_almacen_sel}",
+                                dt_compra,
+                                dt_compra
+                            )
                         )
 
             DataManager.recargar_productos()
@@ -1738,16 +2211,19 @@ class ComprasView(ft.Container):
             self.items_borrador.clear()
             self.renderizar_tabla_borrador()
             self.limpiar_busqueda_producto()
-            self.input_num_comp.value = ""
+            self.input_num_comp.value = self._obtener_siguiente_comprobante_proveedor(id_proveedor)
+            self.radio_moneda.value = "USD"
+            self.dd_modalidad_ingreso.value = "Por Empaque"
             self.input_cant_cajas.value = "1"
             self.input_precio_caja.value = ""
+            self.cambiar_modalidad_ingreso_compra(actualizar_pagina=False)
+            self.cambiar_moneda_compra(actualizar_pagina=False)
             self.cargar_lotes_recientes()
-            self.calcular_costeo_tiempo_real()
             if self.fn_recargar_inventario:
                 self.fn_recargar_inventario()
 
             self.mostrar_mensaje(
-                f"✅ Compra registrada ({simb} {total_compra:.2f}): +{total_unidades_global} unidades sumadas al stock.",
+                f"✅ Compra registrada ({simb} {total_compra:.2f}): +{total_unidades_global} unidades sumadas en {nom_almacen_sel}.",
                 ft.colors.GREEN_700,
                 actualizar=False
             )
@@ -1786,6 +2262,7 @@ class ComprasView(ft.Container):
             self.dialogo_proveedor.open = False
             self.cargar_catalogos()
             self.dropdown_proveedor.value = str(nuevo_id)
+            self.input_num_comp.value = ""
             self.mostrar_mensaje(f"✅ Proveedor '{razon}' registrado.", ft.colors.GREEN, actualizar=False)
             self.page.update()
         except Exception as ex:

@@ -1,4 +1,5 @@
 import datetime
+import threading
 import flet as ft
 from num2words import num2words
 from database import obtener_cursor
@@ -23,7 +24,10 @@ class DataManager:
     almacenes: list[dict] = []
     alertas_vencimiento: list[dict] = []
     nombre_negocio: str = "LIKIO STORE"
-    tc_actual: float = 3.75
+    tc_actual: float = 3.750
+    _timer_tc: threading.Timer | None = None
+    _lock_tc = threading.Lock()
+    _tc_pendiente_bd: float | None = None
     _inicializado: bool = False
 
     @classmethod
@@ -64,6 +68,9 @@ class DataManager:
                     "ALTER TABLE ventas ADD COLUMN garantia_fecha_devolucion DATETIME DEFAULT NULL",
                     "ALTER TABLE detalles_venta ADD COLUMN tipo_cambio_aplicado DECIMAL(10,3) DEFAULT NULL",
                     "ALTER TABLE detalle_ventas ADD COLUMN tipo_cambio_aplicado DECIMAL(10,3) DEFAULT NULL",
+                    "ALTER TABLE configuracion ADD COLUMN tipo_cambio DECIMAL(10,3) DEFAULT 3.750",
+                    "ALTER TABLE compras ADD COLUMN moneda VARCHAR(10) DEFAULT 'USD'",
+                    "ALTER TABLE compras ADD COLUMN almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal'",
                 ):
                     try:
                         cursor.execute(sql_ext)
@@ -87,6 +94,8 @@ class DataManager:
     def cargar_todo(cls, forzar: bool = False):
         """Carga en memoria todas las entidades maestras al iniciar la aplicación."""
         if cls._inicializado and not forzar:
+            cls.flush_tc_pendiente()
+            cls.recargar_configuracion()
             return
         cls.inicializar_esquemas()
         cls.recargar_configuracion()
@@ -98,13 +107,125 @@ class DataManager:
         cls._inicializado = True
 
     @classmethod
+    def formatear_tc(cls, valor=None) -> str:
+        try:
+            v = round(float(valor if valor is not None else cls.tc_actual), 3)
+            if v <= 0.5:
+                v = round(float(cls.tc_actual if cls.tc_actual > 0.5 else 3.750), 3)
+        except (ValueError, TypeError):
+            v = round(float(cls.tc_actual if cls.tc_actual > 0.5 else 3.750), 3)
+        return f"{v:.3f}"
+
+    @staticmethod
+    def parsear_tc_valido(texto_raw) -> float | None:
+        if texto_raw is None:
+            return None
+        txt = str(texto_raw).replace(",", ".").strip()
+        if not txt or txt.endswith("."):
+            return None
+        try:
+            val = round(float(txt), 3)
+            return val if val > 0.5 else None
+        except ValueError:
+            return None
+
+    @classmethod
+    def _persistir_tc_mysql(cls, val: float):
+        try:
+            with obtener_cursor(commit=True) as cursor:
+                cursor.execute("SELECT id FROM configuracion ORDER BY id ASC LIMIT 1")
+                fila = cursor.fetchone()
+                if fila and fila[0] is not None:
+                    cursor.execute("UPDATE configuracion SET tipo_cambio = %s WHERE id = %s", (val, fila[0]))
+                else:
+                    cursor.execute(
+                        """INSERT INTO configuracion
+                           (id, nombre_negocio, ruc, direccion, referencia, telefono, mensaje_ticket, tipo_cambio)
+                           VALUES (1, 'LIKIO STORE', '', '', '', '', '¡Gracias por su preferencia!', %s)""",
+                        (val,)
+                    )
+        except Exception as ex:
+            print(f"[DataManager] Error guardando tipo_cambio: {ex}")
+
+    @classmethod
+    def _disparar_guardado_debounce_tc(cls, val: float):
+        with cls._lock_tc:
+            cls._timer_tc = None
+            cls._tc_pendiente_bd = None
+        cls._persistir_tc_mysql(val)
+
+    @classmethod
+    def programar_guardado_tc(cls, valor_raw, delay: float = 0.6) -> float | None:
+        """
+        En on_change: actualiza DataManager.tc_actual al instante si el número es válido (> 0.5)
+        y programa un guardado con debounce (~0.6 s) hacia MySQL cancelando el timer previo.
+        """
+        val = cls.parsear_tc_valido(valor_raw)
+        with cls._lock_tc:
+            if cls._timer_tc is not None:
+                cls._timer_tc.cancel()
+                cls._timer_tc = None
+            if val is None:
+                cls._tc_pendiente_bd = None
+                return None
+            cls.tc_actual = val
+            cls._tc_pendiente_bd = val
+            timer = threading.Timer(delay, cls._disparar_guardado_debounce_tc, args=(val,))
+            timer.daemon = True
+            cls._timer_tc = timer
+            timer.start()
+        return val
+
+    @classmethod
+    def flush_tc_pendiente(cls):
+        """Vuelca de inmediato a MySQL cualquier cambio de TC pendiente en el timer de debounce."""
+        with cls._lock_tc:
+            val_pend = cls._tc_pendiente_bd
+            if cls._timer_tc is not None:
+                cls._timer_tc.cancel()
+                cls._timer_tc = None
+            cls._tc_pendiente_bd = None
+        if val_pend is not None:
+            cls._persistir_tc_mysql(val_pend)
+
+    @classmethod
+    def guardar_tipo_cambio(cls, valor_raw) -> float | None:
+        """
+        Valida que el Tipo de Cambio sea numérico y > 0.5 (ignorando textos incompletos como '' o '3.'),
+        cancela cualquier timer pendiente, actualiza DataManager.tc_actual y persiste en MySQL con commit=True.
+        """
+        val = cls.parsear_tc_valido(valor_raw)
+        with cls._lock_tc:
+            if cls._timer_tc is not None:
+                cls._timer_tc.cancel()
+                cls._timer_tc = None
+            cls._tc_pendiente_bd = None
+            if val is None:
+                return None
+            cls.tc_actual = val
+        cls._persistir_tc_mysql(val)
+        return val
+
+    @classmethod
     def recargar_configuracion(cls):
+        cls.flush_tc_pendiente()
         try:
             with obtener_cursor() as cursor:
-                cursor.execute("SELECT nombre_negocio FROM configuracion LIMIT 1")
-                row = cursor.fetchone()
-                if row and row[0] and str(row[0]).strip():
-                    cls.nombre_negocio = str(row[0]).strip().upper()
+                try:
+                    cursor.execute("SELECT nombre_negocio, tipo_cambio FROM configuracion ORDER BY id ASC LIMIT 1")
+                    row = cursor.fetchone()
+                    if row:
+                        if row[0] and str(row[0]).strip():
+                            cls.nombre_negocio = str(row[0]).strip().upper()
+                        if row[1] is not None:
+                            tc_db = cls.parsear_tc_valido(row[1])
+                            if tc_db is not None:
+                                cls.tc_actual = tc_db
+                except Exception:
+                    cursor.execute("SELECT nombre_negocio FROM configuracion ORDER BY id ASC LIMIT 1")
+                    row = cursor.fetchone()
+                    if row and row[0] and str(row[0]).strip():
+                        cls.nombre_negocio = str(row[0]).strip().upper()
         except Exception:
             pass
 
@@ -879,12 +1000,13 @@ class PosView(ft.Container):
 
         self.input_tipo_cambio = ft.TextField(
             label="Tipo de Cambio (TC)",
-            value="3.75",
+            value=DataManager.formatear_tc(DataManager.tc_actual),
             width=155,
             keyboard_type=ft.KeyboardType.NUMBER,
             text_align=ft.TextAlign.CENTER,
             on_change=self.recalcular_carrito_por_tc,
             on_blur=self.formatear_tipo_cambio,
+            on_submit=self.formatear_tipo_cambio,
             **self.estilo_input
         )
 
@@ -1278,15 +1400,12 @@ class PosView(ft.Container):
 
     # --- LÓGICA CONDICIONAL DEL TIPO DE CAMBIO (TC) Y EMPAQUES DINÁMICOS EN MEMORIA (POS) ---
     def _obtener_tc_actual(self) -> float:
-        """Retorna de forma segura el Tipo de Cambio actual (> 0) conservando hasta 3 decimales, con fallback a 3.75."""
-        try:
-            txt = (self.input_tipo_cambio.value or "").replace(",", ".").strip()
-            val = round(float(txt), 3) if txt else 3.75
-            res = val if val > 0 else 3.75
-            DataManager.tc_actual = res
-            return res
-        except ValueError:
-            return DataManager.tc_actual or 3.75
+        """Retorna de forma segura el Tipo de Cambio actual (> 0.5) conservando hasta 3 decimales, con fallback a caché."""
+        val = DataManager.parsear_tc_valido(self.input_tipo_cambio.value)
+        if val is not None:
+            DataManager.tc_actual = val
+            return val
+        return float(DataManager.tc_actual or 3.75)
 
     def _evaluar_precio_con_tc(self, precio_soles: float, precio_dolares: float, moneda: str) -> tuple[float, bool, float]:
         """
@@ -1316,25 +1435,26 @@ class PosView(ft.Container):
         return 0.00, False, 0.00
 
     def formatear_tipo_cambio(self, e=None):
-        """Normaliza visualmente el campo de Tipo de Cambio al perder el foco conservando hasta 3 decimales."""
-        tc_val = self._obtener_tc_actual()
-        s_tc = f"{tc_val:.3f}"
-        self.input_tipo_cambio.value = s_tc[:-1] if s_tc.endswith("0") else s_tc
+        """Persiste de inmediato en on_blur / on_submit cancelando el timer pendiente y formatea a 3 decimales."""
+        guardado = DataManager.guardar_tipo_cambio(self.input_tipo_cambio.value)
+        tc_final = guardado if guardado is not None else float(DataManager.tc_actual)
+        self.input_tipo_cambio.value = DataManager.formatear_tc(tc_final)
         self.recalcular_carrito_por_tc()
 
     def recalcular_carrito_por_tc(self, e=None):
         """
         Recálculo reactivo al modificar el Tipo de Cambio (TC):
-        - Valida de forma segura que el TC sea un decimal válido > 0 (evita ValueError mientras el cajero digita).
+        - En on_change: actualiza DataManager.tc_actual al instante y programa guardado con debounce (~0.6 s).
         - Recalcula surtidos y filas con convertido_por_tc == True y subtotal_editado_manual == False.
-        - Actualiza tabla, totales y ejecuta una sola llamada a page.update().
         """
-        txt_tc = (self.input_tipo_cambio.value or "").replace(",", ".").strip()
-        try:
-            nuevo_tc = round(float(txt_tc), 3)
-            if nuevo_tc <= 0:
-                return
-        except ValueError:
+        if e is not None:
+            nuevo_tc = DataManager.programar_guardado_tc(self.input_tipo_cambio.value)
+        else:
+            nuevo_tc = DataManager.parsear_tc_valido(self.input_tipo_cambio.value)
+        if nuevo_tc is None:
+            return
+        DataManager.tc_actual = nuevo_tc
+        if e is not None and not self.tabla_carrito.rows and not self.producto_pos_actual:
             return
 
         if self.producto_pos_actual:
@@ -1944,6 +2064,10 @@ class PosView(ft.Container):
         if forzar_bd:
             DataManager.recargar_categorias()
             DataManager.recargar_productos()
+        tc_mem_str = DataManager.formatear_tc(DataManager.tc_actual)
+        if self.input_tipo_cambio.value != tc_mem_str:
+            self.input_tipo_cambio.value = tc_mem_str
+            self.recalcular_carrito_por_tc()
         self._renderizar_botones_categorias()
         self._actualizar_panel_alertas_vencimiento(actualizar_pagina=False)
         if self.producto_pos_actual:
