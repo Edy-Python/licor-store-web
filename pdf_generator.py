@@ -62,6 +62,23 @@ def _formatear_fecha_dmy(fecha_raw) -> str:
     return s
 
 
+def monto_a_letras_moneda(monto, moneda: str = "PEN") -> str:
+    """
+    Convierte un monto numérico a texto comercial con centavos exactos sin riesgo de '100/100'.
+    Utiliza divmod(round(float(monto) * 100), 100) y num2words en español.
+    """
+    try:
+        valor = max(0.0, float(monto or 0.0))
+    except (ValueError, TypeError):
+        valor = 0.0
+
+    entero, centimos = divmod(round(valor * 100), 100)
+    texto_entero = num2words(entero, lang='es').capitalize()
+    es_usd = str(moneda or "PEN").strip().upper() in ("USD", "DOLARES", "DÓLARES", "$")
+    nombre_moneda = "Dólares Americanos" if es_usd else "Soles"
+    return f"{texto_entero} con {centimos:02d}/100 {nombre_moneda}"
+
+
 def _obtener_config_empresa():
     """Retorna los datos de configuración de la empresa desde la base de datos."""
     try:
@@ -160,7 +177,8 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
         with obtener_cursor() as cursor:
             cursor.execute("""
                 SELECT v.fecha_emision, v.hora_emision, v.vendedor, v.cliente_nombre, v.cliente_dni, v.cliente_direccion,
-                       v.total_pen, v.total_usd, v.metodo_pago, v.monto_efectivo, v.monto_yape, v.monto_plin,
+                       v.total_pen, v.total_usd, v.metodo_pago, v.monto_efectivo, v.monto_yape,
+                       (COALESCE(v.monto_transferencia, 0) + COALESCE(v.monto_plin, 0)) AS monto_transf,
                        v.monto_tarjeta, v.vuelto, v.condicion_pago, c.celular
                 FROM ventas v
                 LEFT JOIN clientes c ON v.cliente_dni = c.dni
@@ -433,24 +451,18 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
         pdf.ln(2)
         
         if t_pen > 0:
-            entero = int(t_pen)
-            centimos = int(round((t_pen - entero) * 100))
-            texto_pen = num2words(entero, lang='es').capitalize()
             pdf.set_x(margen_izquierdo_tabla)
             pdf.set_font("PrimaSans", size=7)
             pdf.write(3.8, "Son: ")
             pdf.set_font("PrimaSans", 'B', 7)
-            pdf.write(3.8, f"{texto_pen} con {centimos:02d}/100 Soles\n")
+            pdf.write(3.8, f"{monto_a_letras_moneda(t_pen, 'PEN')}\n")
         
         if t_usd > 0:
-            entero_usd = int(t_usd)
-            centimos_usd = int(round((t_usd - entero_usd) * 100))
-            texto_usd = num2words(entero_usd, lang='es').capitalize()
             pdf.set_x(margen_izquierdo_tabla)
             pdf.set_font("PrimaSans", size=7)
             pdf.write(3.8, "Son: ")
             pdf.set_font("PrimaSans", 'B', 7)
-            pdf.write(3.8, f"{texto_usd} con {centimos_usd:02d}/100 Dólares Americanos\n")
+            pdf.write(3.8, f"{monto_a_letras_moneda(t_usd, 'USD')}\n")
         
         pdf.ln(2)
         
@@ -535,16 +547,25 @@ def exportar_recibo_abono_pdf(page: ft.Page, id_pago):
             (p_id, v_id, p_fecha, p_hora, p_monto, p_metodo, p_usuario, p_obs,
              v_cod, v_cliente, v_dni, v_dir, v_total_pen, v_vendedor, v_total_usd) = datos
             p_monto = float(p_monto)
-            es_usd_rec = (float(v_total_pen or 0.0) <= 0 and float(v_total_usd or 0.0) > 0)
-            v_total = float(v_total_usd) if es_usd_rec else float(v_total_pen or 0.0)
+            es_usd_rec = str(p_metodo or "").strip().lower() in ("dólares", "dolares", "usd")
+            v_total = float(v_total_usd or 0.0) if es_usd_rec else float(v_total_pen or 0.0)
             simb_rec = "$" if es_usd_rec else "S/"
-            moneda_letras_rec = "Dólares Americanos" if es_usd_rec else "Soles"
+            moneda_cod_rec = "USD" if es_usd_rec else "PEN"
 
-            cursor.execute("SELECT COALESCE(SUM(monto), 0) FROM pagos_credito WHERE id_venta = %s AND id_pago <= %s", (v_id, p_id))
-            total_pagado_hasta_aqui = float(cursor.fetchone()[0])
+            if es_usd_rec:
+                cursor.execute(
+                    "SELECT COALESCE(SUM(monto), 0) FROM pagos_credito WHERE id_venta = %s AND id_pago <= %s AND metodo_pago = 'Dólares'",
+                    (v_id, p_id)
+                )
+            else:
+                cursor.execute(
+                    "SELECT COALESCE(SUM(monto), 0) FROM pagos_credito WHERE id_venta = %s AND id_pago <= %s AND COALESCE(metodo_pago, '') != 'Dólares'",
+                    (v_id, p_id)
+                )
+            total_pagado_hasta_aqui = float(cursor.fetchone()[0] or 0.0)
 
-            saldo_anterior = max(0.0, v_total - (total_pagado_hasta_aqui - p_monto))
-            saldo_restante = max(0.0, v_total - total_pagado_hasta_aqui)
+            saldo_anterior = max(0.0, round(v_total - (total_pagado_hasta_aqui - p_monto), 2))
+            saldo_restante = max(0.0, round(v_total - total_pagado_hasta_aqui, 2))
 
         conf_empresa = _obtener_config_empresa()
         c_msg_emp = conf_empresa["mensaje"]
@@ -593,13 +614,10 @@ def exportar_recibo_abono_pdf(page: ft.Page, id_pago):
         pdf.cell(40, 5, txt="MONTO ABONADO:", align='L')
         pdf.cell(30, 5, txt=f"{simb_rec} {p_monto:.2f}", ln=True, align='R')
 
-        entero = int(p_monto)
-        centimos = int(round((p_monto - entero) * 100))
-        texto_pen = num2words(entero, lang='es').capitalize()
         pdf.set_font("PrimaSans", size=8)
         pdf.write(4, "Son: ")
         pdf.set_font("PrimaSans", 'B', 8)
-        pdf.write(4, f"{texto_pen} con {centimos:02d}/100 {moneda_letras_rec}\n")
+        pdf.write(4, f"{monto_a_letras_moneda(p_monto, moneda_cod_rec)}\n")
 
         pdf.ln(2)
         fila_rec_info("Método de Pago:", p_metodo)
@@ -670,10 +688,41 @@ def exportar_cierre_turno_pdf(page: ft.Page, id_cierre):
              c_vef, c_vyp, c_vtr, c_vta, c_vusd,
              c_abo, c_gas, c_esp, c_fis, c_dif, c_est, c_obs) = row
 
+            garantias_recibidas_pen = 0.0
+            garantias_devueltas_pen = 0.0
+            try:
+                cursor.execute("""
+                    SELECT COALESCE(SUM(garantia_adelanto), 0)
+                    FROM ventas
+                    WHERE fecha_emision = %s
+                      AND estado != 'Anulada'
+                      AND COALESCE(garantia_adelanto, 0) > 0
+                      AND UPPER(COALESCE(garantia_moneda, 'PEN')) != 'USD'
+                      AND COALESCE(garantia_estado, 'NINGUNA') IN ('EN_CUSTODIA', 'DEVUELTA', 'APLICADA')
+                """, (c_fecha,))
+                row_grec = cursor.fetchone()
+                garantias_recibidas_pen = float(row_grec[0] or 0.0) if row_grec else 0.0
+
+                cursor.execute("""
+                    SELECT COALESCE(SUM(garantia_adelanto), 0)
+                    FROM ventas
+                    WHERE DATE(garantia_fecha_devolucion) = %s
+                      AND estado != 'Anulada'
+                      AND COALESCE(garantia_adelanto, 0) > 0
+                      AND UPPER(COALESCE(garantia_moneda, 'PEN')) != 'USD'
+                      AND COALESCE(garantia_estado, 'NINGUNA') = 'DEVUELTA'
+                """, (c_fecha,))
+                row_gdev = cursor.fetchone()
+                garantias_devueltas_pen = float(row_gdev[0] or 0.0) if row_gdev else 0.0
+            except Exception:
+                pass
+
         conf_empresa = _obtener_config_empresa()
         c_msg_emp = conf_empresa["mensaje"]
 
-        pdf = FPDF(orientation='P', unit='mm', format=(80, 210))
+        lineas_garantia = (1 if garantias_recibidas_pen > 0 else 0) + (1 if garantias_devueltas_pen > 0 else 0)
+        alto_cierre = 210 + (lineas_garantia * 5)
+        pdf = FPDF(orientation='P', unit='mm', format=(80, alto_cierre))
         pdf.set_margins(5, 5, 5)
         pdf.set_auto_page_break(auto=False, margin=0)
 
@@ -720,6 +769,10 @@ def exportar_cierre_turno_pdf(page: ft.Page, id_cierre):
         fila_cie_item("(+) Base Inicial Apertura:", f"S/ {float(c_ape):.2f}")
         fila_cie_item("(+) Ventas en Efectivo:", f"S/ {float(c_vef):.2f}")
         fila_cie_item("(+) Cobranzas de Crédito:", f"S/ {float(c_abo):.2f}")
+        if garantias_recibidas_pen > 0:
+            fila_cie_item("(+) Garantías Recibidas:", f"S/ {garantias_recibidas_pen:.2f}")
+        if garantias_devueltas_pen > 0:
+            fila_cie_item("(-) Garantías Devueltas:", f"S/ {garantias_devueltas_pen:.2f}")
         fila_cie_item("(-) Salidas / Gastos del Día:", f"S/ {float(c_gas):.2f}")
         pdf.ln(1)
 
@@ -994,24 +1047,18 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
         pdf.ln(2)
 
         if t_pen > 0:
-            entero = int(t_pen)
-            centimos = int(round((t_pen - entero) * 100))
-            texto_pen = num2words(entero, lang='es').capitalize()
             pdf.set_x(margen_izquierdo_tabla)
             pdf.set_font("PrimaSans", size=7)
             pdf.write(3.8, "Son: ")
             pdf.set_font("PrimaSans", 'B', 7)
-            pdf.write(3.8, f"{texto_pen} con {centimos:02d}/100 Soles\n")
+            pdf.write(3.8, f"{monto_a_letras_moneda(t_pen, 'PEN')}\n")
 
         if t_usd > 0:
-            entero_usd = int(t_usd)
-            centimos_usd = int(round((t_usd - entero_usd) * 100))
-            texto_usd = num2words(entero_usd, lang='es').capitalize()
             pdf.set_x(margen_izquierdo_tabla)
             pdf.set_font("PrimaSans", size=7)
             pdf.write(3.8, "Son: ")
             pdf.set_font("PrimaSans", 'B', 7)
-            pdf.write(3.8, f"{texto_usd} con {centimos_usd:02d}/100 Dólares Americanos\n")
+            pdf.write(3.8, f"{monto_a_letras_moneda(t_usd, 'USD')}\n")
 
         pdf.ln(2)
 
@@ -1041,105 +1088,6 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
     except Exception as e:
         print(f"Error PDF Proforma: {e}")
         page.open(ft.SnackBar(ft.Text(f"❌ Error al exportar proforma: {e}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
-
-
-# ── CONVERSOR LIGERO EN PYTHON PURO DE NÚMEROS A LETRAS (FORMATO COMERCIAL PERUANO) ──
-def _convertir_menor_1000_es(n: int) -> str:
-    """Convierte un entero entre 0 y 999 a letras en español (apocopado 'UN' al final)."""
-    unidades = (
-        "", "UN", "DOS", "TRES", "CUATRO", "CINCO", "SEIS", "SIETE", "OCHO", "NUEVE",
-        "DIEZ", "ONCE", "DOCE", "TRECE", "CATORCE", "QUINCE",
-        "DIECISÉIS", "DIECISIETE", "DIECIOCHO", "DIECINUEVE",
-        "VEINTE", "VEINTIÚN", "VEINTIDÓS", "VEINTITRÉS", "VEINTICUATRO",
-        "VEINTICINCO", "VEINTISÉIS", "VEINTISIETE", "VEINTIOCHO", "VEINTINUEVE"
-    )
-    decenas = (
-        "", "DIEZ", "VEINTE", "TREINTA", "CUARENTA",
-        "CINCUENTA", "SESENTA", "SETENTA", "OCHENTA", "NOVENTA"
-    )
-    centenas = (
-        "", "CIENTO", "DOSCIENTOS", "TRESCIENTOS", "CUATROCIENTOS",
-        "QUINIENTOS", "SEISCIENTOS", "SETECIENTOS", "OCHOCIENTOS", "NOVECIENTOS"
-    )
-
-    if n == 0:
-        return ""
-    if n == 100:
-        return "CIEN"
-
-    c = n // 100
-    resto = n % 100
-    partes = []
-    if c > 0:
-        partes.append(centenas[c])
-
-    if resto > 0:
-        if resto < 30:
-            partes.append(unidades[resto])
-        else:
-            d = resto // 10
-            u = resto % 10
-            if u == 0:
-                partes.append(decenas[d])
-            else:
-                partes.append(f"{decenas[d]} Y {unidades[u]}")
-
-    return " ".join(partes)
-
-
-def _numero_a_letras_es(monto: float, moneda: str = "PEN") -> str:
-    """
-    Convierte cualquier monto decimal a letras en formato comercial peruano en Python puro:
-    - PEN: SON: [MONTO EN LETRAS] CON XX/100 SOLES
-    - USD: SON: [MONTO EN LETRAS] CON XX/100 DÓLARES AMERICANOS
-    """
-    try:
-        valor = max(0.0, float(monto or 0.0))
-    except (ValueError, TypeError):
-        valor = 0.0
-
-    entero = int(valor)
-    centimos = int(round((valor - entero) * 100))
-    if centimos >= 100:
-        entero += 1
-        centimos = 0
-
-    if entero == 0:
-        letras = "CERO"
-    else:
-        partes_num = []
-        millones = entero // 1_000_000
-        resto_millones = entero % 1_000_000
-        miles = resto_millones // 1_000
-        unidades = resto_millones % 1_000
-
-        if millones > 0:
-            if millones == 1:
-                partes_num.append("UN MILLÓN")
-            else:
-                partes_num.append(f"{_convertir_menor_1000_es(millones)} MILLONES")
-
-        if miles > 0:
-            if miles == 1:
-                partes_num.append("MIL")
-            else:
-                partes_num.append(f"{_convertir_menor_1000_es(miles)} MIL")
-
-        if unidades > 0:
-            txt_u = _convertir_menor_1000_es(unidades)
-            if txt_u.endswith("VEINTIÚN"):
-                txt_u = txt_u[:-8] + "VEINTIUNO"
-            elif txt_u.endswith(" UN"):
-                txt_u = txt_u + "O"
-            elif txt_u == "UN":
-                txt_u = "UNO"
-            partes_num.append(txt_u)
-
-        letras = " ".join(partes_num)
-
-    es_usd = str(moneda or "PEN").strip().upper() in ("USD", "DOLARES", "DÓLARES", "$")
-    sufijo_moneda = "DÓLARES AMERICANOS" if es_usd else "SOLES"
-    return f"SON: {letras} CON {centimos:02d}/100 {sufijo_moneda}"
 
 
 def generar_ticket_proforma_compra(page: ft.Page, items: list, moneda: str = "PEN", usuario_actual: str = "ADMIN"):
@@ -1200,7 +1148,7 @@ def generar_ticket_proforma_compra(page: ft.Page, items: list, moneda: str = "PE
                 "subtotal_str": f"{simb} {subtotal_it:,.2f}"
             })
 
-        leyenda_letras = _numero_a_letras_es(total_general, moneda="USD" if es_usd else "PEN")
+        leyenda_letras = f"SON: {monto_a_letras_moneda(total_general, 'USD' if es_usd else 'PEN').upper()}"
         lineas_letras = textwrap.wrap(leyenda_letras, width=42) or [leyenda_letras]
 
         alto_base = 88
@@ -1222,7 +1170,7 @@ def generar_ticket_proforma_compra(page: ft.Page, items: list, moneda: str = "PE
             pdf.ln(21)
 
         pdf.set_font("PrimaSans", 'B', 10.5)
-        pdf.cell(70, 5, txt="Profroma de Compra", ln=True, align='C')
+        pdf.cell(70, 5, txt="Proforma de Compra", ln=True, align='C')
 
         pdf.set_font("PrimaSans", '', 8)
         pdf.cell(70, 4.2, txt=fecha_hora_str, ln=True, align='C')

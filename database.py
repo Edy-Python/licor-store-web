@@ -585,6 +585,37 @@ def inicializar_tablas():
                 except Exception:
                     pass
 
+            # Índice UNIQUE seguro sobre ventas(codigo_ticket) si no existe y no hay duplicados históricos
+            try:
+                cursor.execute(
+                    "SHOW INDEX FROM ventas WHERE Column_name = 'codigo_ticket' AND Non_unique = 0"
+                )
+                idx_unico_ticket = cursor.fetchone()
+                if not idx_unico_ticket:
+                    cursor.execute(
+                        """SELECT codigo_ticket, COUNT(*)
+                           FROM ventas
+                           GROUP BY codigo_ticket
+                           HAVING COUNT(*) > 1
+                           LIMIT 1"""
+                    )
+                    dup_ticket = cursor.fetchone()
+                    if dup_ticket:
+                        logger.warning(
+                            "[AVISO] No se creó índice UNIQUE en ventas(codigo_ticket) porque existen duplicados históricos (ej. '%s', %s filas).",
+                            dup_ticket[0],
+                            dup_ticket[1]
+                        )
+                    else:
+                        cursor.execute(
+                            "ALTER TABLE ventas ADD UNIQUE INDEX uq_ventas_codigo_ticket (codigo_ticket)"
+                        )
+            except Exception as ex_idx_ticket:
+                logger.warning(
+                    "[AVISO] No se pudo verificar/crear índice UNIQUE en ventas(codigo_ticket): %s",
+                    ex_idx_ticket
+                )
+
             # 10. TABLA: DETALLES_VENTA (Ítems Vendidos con Llaves Foráneas)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS detalles_venta (

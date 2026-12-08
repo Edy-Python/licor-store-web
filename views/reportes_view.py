@@ -506,7 +506,9 @@ class ReportesView(ft.Container):
         try:
             query = """
                 SELECT codigo_ticket, fecha_emision, hora_emision, vendedor, cliente_nombre, cliente_dni, 
-                       condicion_pago, metodo_pago, monto_efectivo, monto_yape, monto_plin, monto_tarjeta, vuelto, 
+                       condicion_pago, metodo_pago, monto_efectivo, monto_yape,
+                       (COALESCE(monto_transferencia, 0) + COALESCE(monto_plin, 0)) AS monto_transf,
+                       monto_tarjeta, vuelto, 
                        total_pen, total_usd, utilidad_pen, estado, observaciones
                 FROM ventas 
                 WHERE 1=1

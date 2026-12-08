@@ -60,6 +60,7 @@ class CajasView(ft.Container):
         self.lbl_caja_efectivo = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.GREEN)
         self.lbl_caja_cobranzas = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.TEAL_700)
         self.lbl_caja_yape = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.PURPLE)
+        self.lbl_caja_transferencia = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.BLUE_700)
         self.lbl_caja_tarjeta = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.ORANGE)
         self.lbl_caja_credito = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.INDIGO_700)
         self.lbl_caja_gastos = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.RED_700)
@@ -124,6 +125,7 @@ class CajasView(ft.Container):
                 ft.DataColumn(ft.Text("M. Principal", weight=ft.FontWeight.BOLD)),
                 ft.DataColumn(ft.Text("Efectivo", weight=ft.FontWeight.BOLD)),
                 ft.DataColumn(ft.Text("Yape", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Transferencia", weight=ft.FontWeight.BOLD)),
                 ft.DataColumn(ft.Text("Tarjeta", weight=ft.FontWeight.BOLD)),
                 ft.DataColumn(ft.Text("Total (S/)", weight=ft.FontWeight.BOLD)),
                 ft.DataColumn(ft.Text("Dólares ($)", weight=ft.FontWeight.BOLD))
@@ -139,6 +141,7 @@ class CajasView(ft.Container):
                     self.crear_tarjeta_caja("Efectivo Ventas", self.lbl_caja_efectivo, ft.colors.GREEN),
                     self.crear_tarjeta_caja("Cobranzas Crédito", self.lbl_caja_cobranzas, ft.colors.TEAL_700),
                     self.crear_tarjeta_caja("Yape", self.lbl_caja_yape, ft.colors.PURPLE),
+                    self.crear_tarjeta_caja("Transferencia", self.lbl_caja_transferencia, ft.colors.BLUE_700),
                     self.crear_tarjeta_caja("Tarjeta", self.lbl_caja_tarjeta, ft.colors.ORANGE),
                     self.crear_tarjeta_caja("Créditos Emitidos", self.lbl_caja_credito, ft.colors.INDIGO_700),
                     self.crear_tarjeta_caja("Gastos del Día", self.lbl_caja_gastos, ft.colors.RED_700),
@@ -459,7 +462,7 @@ class CajasView(ft.Container):
             ),
             actions=[
                 ft.TextButton("Cancelar", on_click=lambda _: self.page.close(self.dialogo_abono)),
-                ft.ElevatedButton("Guardar Abono", bgcolor=ft.colors.GREEN_700, color=ft.colors.WHITE, on_click=self.guardar_cobro_credito)
+                self._crear_boton_guardar_abono()
             ]
         )
 
@@ -528,9 +531,27 @@ class CajasView(ft.Container):
             ),
             actions=[
                 ft.TextButton("Cancelar", on_click=lambda _: self.page.close(self.dialogo_nuevo_gasto)),
-                ft.ElevatedButton("Guardar Egreso", bgcolor=ft.colors.RED_700, color=ft.colors.WHITE, on_click=self.guardar_gasto)
+                self._crear_boton_guardar_gasto()
             ]
         )
+
+    def _crear_boton_guardar_abono(self):
+        self.btn_guardar_abono = ft.ElevatedButton(
+            "Guardar Abono",
+            bgcolor=ft.colors.GREEN_700,
+            color=ft.colors.WHITE,
+            on_click=self.guardar_cobro_credito
+        )
+        return self.btn_guardar_abono
+
+    def _crear_boton_guardar_gasto(self):
+        self.btn_guardar_gasto = ft.ElevatedButton(
+            "Guardar Egreso",
+            bgcolor=ft.colors.RED_700,
+            color=ft.colors.WHITE,
+            on_click=self.guardar_gasto
+        )
+        return self.btn_guardar_gasto
 
     # --- CONTROLADORES DE FECHA Y PESTAÑAS ---
     def cambiar_fecha_calendario(self, e):
@@ -586,7 +607,9 @@ class CajasView(ft.Container):
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("""
-                    SELECT codigo_ticket, hora_emision, metodo_pago, monto_efectivo, monto_yape, monto_plin, monto_tarjeta, total_pen, total_usd, vuelto, condicion_pago, COALESCE(monto_dolares, 0)
+                    SELECT codigo_ticket, hora_emision, metodo_pago, monto_efectivo, monto_yape,
+                           (COALESCE(monto_transferencia, 0) + COALESCE(monto_plin, 0)) AS monto_transf,
+                           monto_tarjeta, total_pen, total_usd, vuelto, condicion_pago, COALESCE(monto_dolares, 0)
                     FROM ventas WHERE fecha_emision = %s AND estado != 'Anulada' ORDER BY hora_emision DESC
                 """, (fecha_consulta,))
                 filas = cursor.fetchall()
@@ -618,7 +641,8 @@ class CajasView(ft.Container):
                         ft.DataCell(ft.Text(cod)), ft.DataCell(ft.Text(str(hora))),
                         ft.DataCell(ft.Text(cond, color=color_cond, weight=ft.FontWeight.BOLD)),
                         ft.DataCell(ft.Text(met)),
-                        ft.DataCell(ft.Text(f"{ef_neto:.2f}")), ft.DataCell(ft.Text(f"{m_ya:.2f}")), 
+                        ft.DataCell(ft.Text(f"{ef_neto:.2f}")), ft.DataCell(ft.Text(f"{m_ya:.2f}")),
+                        ft.DataCell(ft.Text(f"{m_tr:.2f}")),
                         ft.DataCell(ft.Text(f"{float(ta):.2f}")), ft.DataCell(ft.Text(f"{float(total):.2f}", weight=ft.FontWeight.BOLD)),
                         ft.DataCell(ft.Text(f"{float(t_usd):.2f}", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_800))
                     ]))
@@ -690,6 +714,7 @@ class CajasView(ft.Container):
                 self.lbl_caja_efectivo.value = f"S/ {tot_ef:.2f}"
                 self.lbl_caja_cobranzas.value = f"S/ {tot_cob_ef:.2f}"
                 self.lbl_caja_yape.value = f"S/ {tot_ya:.2f}"
+                self.lbl_caja_transferencia.value = f"S/ {tot_tr:.2f}"
                 self.lbl_caja_tarjeta.value = f"S/ {tot_ta:.2f}"
                 self.lbl_caja_credito.value = f"S/ {tot_cred:.2f} | $ {tot_cred_usd:.2f}" if tot_cred_usd > 0 else f"S/ {tot_cred:.2f}"
                 self.lbl_caja_gastos.value = f"S/ {tot_gas:.2f}"
@@ -855,40 +880,90 @@ class CajasView(ft.Container):
         self.page.open(self.dialogo_abono)
 
     def guardar_cobro_credito(self, e=None):
-        info = self.datos_credito_seleccionado
-        if not info:
+        btn = e.control if (e and hasattr(e, "control") and e.control) else getattr(self, "btn_guardar_abono", None)
+        if btn and btn.disabled:
             return
-        id_v, cod, cli, saldo_act = info[0], info[1], info[2], info[3]
-        mon_cred = info[4] if len(info) > 4 else "PEN"
-        s_pen_prev = float(info[5]) if len(info) > 5 else (0.0 if mon_cred == "USD" else float(saldo_act))
-        s_usd_prev = float(info[6]) if len(info) > 6 else (float(saldo_act) if mon_cred == "USD" else 0.0)
-        simb_c = "$" if mon_cred == "USD" else "S/"
-        try:
-            monto = float((self.inp_monto_abono.value or "").replace(",", ".").strip())
-            if monto <= 0:
-                self.page.open(ft.SnackBar(ft.Text("El monto del abono debe ser mayor a 0."), bgcolor=ft.colors.RED))
-                return
-            if monto > (saldo_act + 0.01):
-                self.page.open(ft.SnackBar(ft.Text(f"El abono no puede superar la deuda en {simb_c} ({simb_c} {saldo_act:.2f})."), bgcolor=ft.colors.RED))
-                return
-        except ValueError:
-            self.page.open(ft.SnackBar(ft.Text("Monto inválido."), bgcolor=ft.colors.RED))
-            return
-
-        ahora_pe = ahora_local()
-        usr = self.page.nombre_usuario if hasattr(self.page, 'nombre_usuario') and self.page.nombre_usuario else "Admin"
-        metodo_guardar = "Dólares" if mon_cred == "USD" else (self.drop_metodo_abono.value or "Efectivo")
+        if btn:
+            btn.disabled = True
+            self.page.update()
 
         try:
+            info = self.datos_credito_seleccionado
+            if not info:
+                return
+            id_v, cod, cli, _ = info[0], info[1], info[2], info[3]
+            mon_cred = info[4] if len(info) > 4 else "PEN"
+            simb_c = "$" if mon_cred == "USD" else "S/"
+            try:
+                monto = round(float((self.inp_monto_abono.value or "").replace(",", ".").strip()), 2)
+                if monto <= 0:
+                    self.page.open(ft.SnackBar(ft.Text("El monto del abono debe ser mayor a 0."), bgcolor=ft.colors.RED))
+                    return
+            except ValueError:
+                self.page.open(ft.SnackBar(ft.Text("Monto inválido."), bgcolor=ft.colors.RED))
+                return
+
+            ahora_pe = ahora_local()
+            usr = self.page.nombre_usuario if hasattr(self.page, 'nombre_usuario') and self.page.nombre_usuario else "Admin"
+            metodo_guardar = "Dólares" if mon_cred == "USD" else (self.drop_metodo_abono.value or "Efectivo")
+            obs_abono = (self.inp_obs_abono.value or "").strip()
+
             with obtener_cursor(commit=True) as cursor:
+                cursor.execute(
+                    "SELECT total_pen, COALESCE(total_usd, 0), estado FROM ventas WHERE id_venta = %s FOR UPDATE",
+                    (id_v,)
+                )
+                fila_venta = cursor.fetchone()
+                if not fila_venta:
+                    self.page.open(ft.SnackBar(ft.Text("No se encontró la venta asociada al crédito."), bgcolor=ft.colors.RED))
+                    return
+
+                tot_pen_bd = float(fila_venta[0] or 0.0)
+                tot_usd_bd = float(fila_venta[1] or 0.0)
+                estado_bd = str(fila_venta[2] or "")
+                if estado_bd == "Anulada":
+                    self.page.open(ft.SnackBar(ft.Text("No se puede registrar abonos sobre una venta anulada."), bgcolor=ft.colors.RED))
+                    return
+
+                cursor.execute(
+                    """SELECT COALESCE(SUM(CASE WHEN COALESCE(metodo_pago, '') != 'Dólares' THEN monto ELSE 0 END), 0),
+                              COALESCE(SUM(CASE WHEN COALESCE(metodo_pago, '') = 'Dólares' THEN monto ELSE 0 END), 0)
+                       FROM pagos_credito
+                       WHERE id_venta = %s""",
+                    (id_v,)
+                )
+                fila_pagos = cursor.fetchone()
+                ab_pen_bd = float(fila_pagos[0] or 0.0) if fila_pagos else 0.0
+                ab_usd_bd = float(fila_pagos[1] or 0.0) if fila_pagos else 0.0
+
+                if tot_pen_bd > 0 and tot_usd_bd > 0:
+                    saldo_real_pen = max(0.0, round(tot_pen_bd - ab_pen_bd, 2))
+                    saldo_real_usd = max(0.0, round(tot_usd_bd - ab_usd_bd, 2))
+                elif tot_usd_bd > 0 and tot_pen_bd <= 0:
+                    saldo_real_pen = 0.0
+                    saldo_real_usd = max(0.0, round(tot_usd_bd - (ab_usd_bd + ab_pen_bd), 2))
+                else:
+                    saldo_real_pen = max(0.0, round(tot_pen_bd - (ab_pen_bd + ab_usd_bd), 2))
+                    saldo_real_usd = 0.0
+
+                saldo_real_objetivo = saldo_real_usd if mon_cred == "USD" else saldo_real_pen
+                if saldo_real_objetivo <= 0.009 or monto > (saldo_real_objetivo + 0.01):
+                    self.page.open(
+                        ft.SnackBar(
+                            ft.Text(f"El abono no puede superar la deuda real en {simb_c} ({simb_c} {saldo_real_objetivo:.2f})."),
+                            bgcolor=ft.colors.RED
+                        )
+                    )
+                    return
+
                 cursor.execute("""
                     INSERT INTO pagos_credito (id_venta, fecha, hora, monto, metodo_pago, usuario, observaciones)
                     VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (id_v, ahora_pe.date(), ahora_pe.time(), monto, metodo_guardar, usr, self.inp_obs_abono.value.strip()))
+                """, (id_v, ahora_pe.date(), ahora_pe.time(), monto, metodo_guardar, usr, obs_abono))
                 id_nuevo_pago = cursor.lastrowid
 
-                nuevo_s_pen = max(0.0, round(s_pen_prev - (monto if mon_cred == "PEN" else 0.0), 2))
-                nuevo_s_usd = max(0.0, round(s_usd_prev - (monto if mon_cred == "USD" else 0.0), 2))
+                nuevo_s_pen = max(0.0, round(saldo_real_pen - (monto if mon_cred == "PEN" else 0.0), 2))
+                nuevo_s_usd = max(0.0, round(saldo_real_usd - (monto if mon_cred == "USD" else 0.0), 2))
                 if nuevo_s_pen <= 0.01 and nuevo_s_usd <= 0.01:
                     cursor.execute("UPDATE ventas SET estado = 'Pagada' WHERE id_venta = %s", (id_v,))
                 else:
@@ -917,6 +992,10 @@ class CajasView(ft.Container):
         except Exception as ex:
             print(f"Error registrando abono: {ex}")
             self.page.open(ft.SnackBar(ft.Text(f"❌ Error al registrar abono: {ex}"), bgcolor=ft.colors.RED))
+        finally:
+            if btn:
+                btn.disabled = False
+                self.page.update()
 
     def abrir_historial_credito(self, id_v, cod, cli):
         self.tabla_historial_abonos.rows.clear()
@@ -1202,29 +1281,36 @@ class CajasView(ft.Container):
         self.page.open(self.dialogo_nuevo_gasto)
 
     def guardar_gasto(self, e=None):
-        con = (self.inp_gasto_concepto.value or "").strip()
-        if not con:
-            self.page.open(ft.SnackBar(ft.Text("Debe ingresar el concepto o motivo del gasto."), bgcolor=ft.colors.RED))
+        btn = e.control if (e and hasattr(e, "control") and e.control) else getattr(self, "btn_guardar_gasto", None)
+        if btn and btn.disabled:
             return
+        if btn:
+            btn.disabled = True
+            self.page.update()
+
         try:
-            m = float((self.inp_gasto_monto.value or "").replace(",", ".").strip())
-            if m <= 0:
-                self.page.open(ft.SnackBar(ft.Text("El monto debe ser mayor a 0."), bgcolor=ft.colors.RED))
+            con = (self.inp_gasto_concepto.value or "").strip()
+            if not con:
+                self.page.open(ft.SnackBar(ft.Text("Debe ingresar el concepto o motivo del gasto."), bgcolor=ft.colors.RED))
                 return
-        except ValueError:
-            self.page.open(ft.SnackBar(ft.Text("Monto inválido."), bgcolor=ft.colors.RED))
-            return
+            try:
+                m = float((self.inp_gasto_monto.value or "").replace(",", ".").strip())
+                if m <= 0:
+                    self.page.open(ft.SnackBar(ft.Text("El monto debe ser mayor a 0."), bgcolor=ft.colors.RED))
+                    return
+            except ValueError:
+                self.page.open(ft.SnackBar(ft.Text("Monto inválido."), bgcolor=ft.colors.RED))
+                return
 
-        ahora_pe = ahora_local()
-        fecha_g = self.input_fecha_gastos.value if self.input_fecha_gastos.value else ahora_pe.date()
-        usr = self.page.nombre_usuario if hasattr(self.page, 'nombre_usuario') and self.page.nombre_usuario else "Admin"
+            ahora_pe = ahora_local()
+            fecha_g = self.input_fecha_gastos.value if self.input_fecha_gastos.value else ahora_pe.date()
+            usr = self.page.nombre_usuario if hasattr(self.page, 'nombre_usuario') and self.page.nombre_usuario else "Admin"
 
-        try:
             with obtener_cursor(commit=True) as cursor:
                 cursor.execute("""
                     INSERT INTO gastos (fecha, hora, concepto, monto, categoria, usuario, comprobante)
                     VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (fecha_g, ahora_pe.time(), con, m, self.drop_gasto_cat.value, usr, self.inp_gasto_comp.value.strip()))
+                """, (fecha_g, ahora_pe.time(), con, m, self.drop_gasto_cat.value, usr, (self.inp_gasto_comp.value or "").strip()))
 
             self.page.close(self.dialogo_nuevo_gasto)
             self.cargar_gastos_dia()
@@ -1233,6 +1319,10 @@ class CajasView(ft.Container):
         except Exception as ex:
             print(f"Error guardando gasto: {ex}")
             self.page.open(ft.SnackBar(ft.Text(f"❌ Error al guardar gasto: {ex}"), bgcolor=ft.colors.RED))
+        finally:
+            if btn:
+                btn.disabled = False
+                self.page.update()
 
     def _eliminar_gasto_bd_confirmado(self, id_g):
         if getattr(self.page, "rol_usuario", None) != "admin":

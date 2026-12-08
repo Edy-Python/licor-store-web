@@ -1,10 +1,13 @@
 import flet as ft
 import pandas as pd
+import logging
 import os
 import secrets
 from database import obtener_cursor, hash_password, verify_password
 from time_service import ahora_local
 from .pos_view import DataManager
+
+logger = logging.getLogger("likio.config")
 
 class ConfigView(ft.Container):
     def __init__(self, page: ft.Page, fn_actualizar_nombre_negocio=None):
@@ -156,10 +159,13 @@ class ConfigView(ft.Container):
             self.page.open(ft.SnackBar(ft.Text("Acceso denegado: Solo el administrador puede eliminar usuarios.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
             return
         try:
-            with obtener_cursor(commit=True) as cursor: cursor.execute("DELETE FROM usuarios WHERE id=%s", (id_u,))
+            with obtener_cursor(commit=True) as cursor:
+                cursor.execute("DELETE FROM usuarios WHERE id=%s", (id_u,))
             self.page.open(ft.SnackBar(ft.Text("✅ Usuario eliminado", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
             self.cargar_usuarios()
-        except: pass
+        except Exception as ex:
+            logging.exception("Error eliminando usuario id=%s", id_u)
+            self.page.open(ft.SnackBar(ft.Text(f"❌ Error al eliminar usuario: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
 
     def cambiar_password_personal(self, e):
         if not self.input_pass_actual.value or not self.input_pass_nueva.value:
@@ -207,7 +213,14 @@ class ConfigView(ft.Container):
                 ("traslados", "SELECT id, codigo_lote, id_producto, id_almacen_origen, id_almacen_destino, cantidad, estado, observacion, fecha_salida, fecha_recepcion FROM traslados ORDER BY id DESC"),
                 ("traslados_cabecera", "SELECT id, codigo_lote, id_almacen_origen, id_almacen_destino, total_items, total_unidades, estado, observaciones, fecha_salida, fecha_recepcion FROM traslados_cabecera ORDER BY id DESC"),
                 ("proveedores", "SELECT id, ruc, razon_social, telefono, direccion FROM proveedores ORDER BY id ASC"),
-                ("compras", "SELECT id, id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante, estado_pago, total_compra FROM compras ORDER BY id DESC"),
+                (
+                    "compras",
+                    """SELECT id, id_proveedor, fecha_compra, tipo_comprobante, numero_comprobante,
+                              estado_pago, total_compra,
+                              COALESCE(moneda, 'USD') AS moneda,
+                              COALESCE(almacen_destino, 'Almacén Principal') AS almacen_destino
+                       FROM compras ORDER BY id DESC"""
+                ),
                 ("lotes_ingreso", "SELECT id, id_compra, id_producto, cantidad_cajas, unidades_por_caja, cantidad_total_unidades, stock_restante, precio_compra_caja, costo_unitario FROM lotes_ingreso ORDER BY id DESC"),
                 ("ventas", "SELECT * FROM ventas ORDER BY id_venta DESC"),
                 ("detalles_venta", "SELECT * FROM detalles_venta ORDER BY id_detalle DESC"),
@@ -225,6 +238,8 @@ class ConfigView(ft.Container):
             timestamp = ahora_local().strftime("%Y%m%d_%H%M%S")
             nombre_archivo = f"Backup_LicorStore_{timestamp}_{secrets.token_urlsafe(8)}.xlsx"
             ruta_archivo = os.path.join(dir_assets, nombre_archivo)
+            tablas_fallidas = []
+            hojas_escritas = 0
             with pd.ExcelWriter(ruta_archivo, engine='openpyxl') as writer:
                 with obtener_cursor() as cursor:
                     for nombre_tabla, query in tablas_a_respaldar:
@@ -234,10 +249,36 @@ class ConfigView(ft.Container):
                             filas = cursor.fetchall()
                             df = pd.DataFrame(filas, columns=cols)
                             df.to_excel(writer, sheet_name=nombre_tabla[:31], index=False)
-                        except Exception: pass
+                            hojas_escritas += 1
+                        except Exception:
+                            logging.exception("Error respaldando la tabla '%s' en generar_backup_completo", nombre_tabla)
+                            tablas_fallidas.append(nombre_tabla)
+                if hojas_escritas == 0:
+                    pd.DataFrame(
+                        [{"estado": "ERROR", "tablas_fallidas": ", ".join(tablas_fallidas)}]
+                    ).to_excel(writer, sheet_name="errores_backup", index=False)
+
+            if hojas_escritas == 0:
+                raise RuntimeError(f"No se pudo respaldar ninguna hoja ({', '.join(tablas_fallidas)}).")
+
             self.page.launch_url(f"/{nombre_archivo}", web_window_name="_blank")
-            self.page.open(ft.SnackBar(ft.Text(f"✅ ¡Copia descargada ({nombre_archivo})!", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN, duration=6000))
+            if tablas_fallidas:
+                faltantes_txt = ", ".join(tablas_fallidas)
+                self.page.open(
+                    ft.SnackBar(
+                        ft.Text(
+                            f"⚠️ Respaldo parcial ({nombre_archivo}). Faltaron las hojas: {faltantes_txt}",
+                            color=ft.colors.WHITE,
+                            weight=ft.FontWeight.BOLD
+                        ),
+                        bgcolor=ft.colors.ORANGE_900,
+                        duration=9000
+                    )
+                )
+            else:
+                self.page.open(ft.SnackBar(ft.Text(f"✅ ¡Copia descargada ({nombre_archivo})!", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN, duration=6000))
         except Exception as ex:
+            logging.exception("Error general al generar backup completo")
             self.page.open(ft.SnackBar(ft.Text(f"❌ Error al generar backup: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
 
     def cambiar_pestana_config(self, e):
