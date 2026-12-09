@@ -4,17 +4,19 @@ import pandas as pd
 import os
 import secrets
 from database import obtener_cursor
-from pdf_generator import exportar_ticket_pdf
+from pdf_generator import exportar_ticket_pdf, exportar_proforma_pdf
 from time_service import ahora_local, fecha_local
 from .pos_view import DataManager
 
 class ReportesView(ft.Container):
-    def __init__(self, page: ft.Page, fn_ver_nota_venta=None, fn_solicitar_password=None, fn_cargar_inventario=None):
+    def __init__(self, page: ft.Page, fn_ver_nota_venta=None, fn_solicitar_password=None, fn_cargar_inventario=None,
+                 fn_cargar_proforma_pos=None):
         super().__init__()
         self.page = page
         self.fn_ver_nota_venta = fn_ver_nota_venta
         self.fn_solicitar_password = fn_solicitar_password
         self.fn_cargar_inventario = fn_cargar_inventario
+        self.fn_cargar_proforma_pos = fn_cargar_proforma_pos
         self.visible = False
 
         # Estilo de tarjeta principal
@@ -133,13 +135,17 @@ class ReportesView(ft.Container):
             ])
         )
 
+        # 6b. Tab Proformas Activas
+        self.tab_proformas = self._construir_tab_proformas()
+
         # 7. Tabs de navegación de Reportes
         self.tabs_reportes = ft.Tabs(
             selected_index=0,
             on_change=self.cambiar_pestana_reportes,
             tabs=[
                 ft.Tab(text="Historial y Gráficos"),
-                ft.Tab(text="Auditoría y Utilidades")
+                ft.Tab(text="Auditoría y Utilidades"),
+                ft.Tab(text="Proformas Activas")
             ]
         )
 
@@ -148,7 +154,8 @@ class ReportesView(ft.Container):
             ft.Text("Centro de Reportes", size=24, weight=ft.FontWeight.BOLD),
             self.tabs_reportes,
             self.tab_graficos,
-            self.tab_auditoria
+            self.tab_auditoria,
+            self.tab_proformas
         ])
 
     # --- CONTROLADORES DE FECHA Y FILTROS ---
@@ -174,17 +181,288 @@ class ReportesView(ft.Container):
             self.cargar_ventas_diarias()
 
     def cambiar_pestana_reportes(self, e):
-        if e.control.selected_index == 0:
-            self.tab_graficos.visible = True
-            self.tab_auditoria.visible = False
-        else:
-            self.tab_graficos.visible = False
-            self.tab_auditoria.visible = True
+        idx = e.control.selected_index
+        self.tab_graficos.visible = (idx == 0)
+        self.tab_auditoria.visible = (idx == 1)
+        self.tab_proformas.visible = (idx == 2)
+        if idx == 2:
+            self.cargar_proformas(actualizar_pagina=False)
         self.page.update()
 
     def refrescar_datos(self):
         self.cargar_ventas_diarias()
         self.cargar_auditoria_y_utilidad()
+        if getattr(self, "tab_proformas", None) is not None and self.tab_proformas.visible:
+            self.cargar_proformas(actualizar_pagina=False)
+
+    # --- PESTAÑA: PROFORMAS ACTIVAS ---
+    def _construir_tab_proformas(self):
+        self.filtro_estado_pf = ft.SegmentedButton(
+            selected={"Activas"},
+            allow_multiple_selection=False,
+            on_change=self._cambiar_filtro_pf,
+            segments=[
+                ft.Segment(value="Activas", label=ft.Text("Activas")),
+                ft.Segment(value="Vencidas", label=ft.Text("Vencidas")),
+                ft.Segment(value="Convertidas", label=ft.Text("Convertidas")),
+                ft.Segment(value="Todas", label=ft.Text("Todas")),
+            ]
+        )
+        self.input_buscar_pf = ft.TextField(
+            label="Buscar por código, cliente o DNI...", prefix_icon=ft.icons.SEARCH,
+            on_submit=lambda e: self.cargar_proformas(),
+            height=42, text_size=13, dense=True, expand=True
+        )
+        self.lbl_resumen_pf = ft.Text("", size=12, color="#64748B")
+        self.tabla_proformas = ft.DataTable(
+            heading_row_color=ft.colors.GREY_100,
+            border_radius=8,
+            border=ft.border.all(1, ft.colors.GREY_200),
+            column_spacing=18,
+            columns=[
+                ft.DataColumn(ft.Text("Código", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Emisión", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Vence", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Cliente", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Total (S/)", weight=ft.FontWeight.BOLD), numeric=True),
+                ft.DataColumn(ft.Text("Total ($)", weight=ft.FontWeight.BOLD), numeric=True),
+                ft.DataColumn(ft.Text("Ítems", weight=ft.FontWeight.BOLD), numeric=True),
+                ft.DataColumn(ft.Text("Estado", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD)),
+            ],
+            rows=[]
+        )
+        return ft.Container(
+            padding=10,
+            visible=False,
+            content=ft.Column([
+                ft.Row([
+                    self.filtro_estado_pf,
+                    ft.IconButton(ft.icons.REFRESH, tooltip="Actualizar", on_click=lambda e: self.cargar_proformas()),
+                ], wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Row([self.input_buscar_pf]),
+                self.lbl_resumen_pf,
+                ft.Column([self.tabla_proformas], scroll=ft.ScrollMode.AUTO)
+            ])
+        )
+
+    def _cambiar_filtro_pf(self, e):
+        # Flet 0.23: e.data llega como lista JSON con el segmento seleccionado
+        try:
+            import json
+            sel = json.loads(e.data) if e.data else []
+            if sel:
+                self.filtro_estado_pf.selected = {str(sel[0])}
+        except Exception:
+            pass
+        self.cargar_proformas()
+
+    @staticmethod
+    def _badge_pf(texto: str, fondo: str, color: str) -> ft.Container:
+        return ft.Container(
+            padding=ft.padding.symmetric(horizontal=8, vertical=2),
+            bgcolor=fondo, border_radius=10,
+            content=ft.Text(texto, size=11, color=color, weight=ft.FontWeight.BOLD)
+        )
+
+    def cargar_proformas(self, actualizar_pagina: bool = True):
+        if not hasattr(self, "tabla_proformas"):
+            return
+        filtro = next(iter(self.filtro_estado_pf.selected or {"Activas"}), "Activas")
+        busq = (self.input_buscar_pf.value or "").strip().lower()
+        hoy = fecha_local()
+        self.tabla_proformas.rows.clear()
+        try:
+            with obtener_cursor() as cursor:
+                cursor.execute("""
+                    SELECT pr.id, pr.fecha_emision, pr.fecha_vencimiento, COALESCE(pr.dias_vigencia, 7),
+                           COALESCE(NULLIF(TRIM(pr.estado), ''), 'Activa'),
+                           COALESCE(NULLIF(TRIM(pr.cliente_nombre), ''), NULLIF(c.nombre_razon_social, ''), c.nombre, ''),
+                           COALESCE(NULLIF(TRIM(pr.cliente_dni), ''), NULLIF(c.numero_documento, ''), ''),
+                           pr.total, pr.total_pen, pr.total_usd, COALESCE(pr.moneda, 'PEN'),
+                           (SELECT COUNT(*) FROM detalle_proformas dp WHERE dp.id_proforma = pr.id),
+                           pr.id_venta_convertida
+                    FROM proformas pr
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    ORDER BY pr.id DESC
+                    LIMIT 500
+                """)
+                filas = cursor.fetchall()
+        except Exception as ex:
+            self.lbl_resumen_pf.value = f"Error cargando proformas: {ex}"
+            if actualizar_pagina:
+                self.page.update()
+            return
+
+        es_admin = getattr(self.page, "rol_usuario", None) == "admin"
+        mostrados = 0
+        for f in filas:
+            id_pf, f_emi, f_venc, dias, estado, cli, dni, total, t_pen, t_usd, moneda, n_items, id_vta = f
+            if f_venc is None and f_emi is not None:
+                try:
+                    f_venc = f_emi + datetime.timedelta(days=int(dias or 7))
+                except Exception:
+                    f_venc = None
+            if isinstance(f_venc, datetime.datetime):
+                f_venc = f_venc.date()
+            estado_ef = estado
+            if estado == "Pendiente":
+                estado_ef = "Activa"
+            if estado_ef == "Activa" and f_venc is not None and f_venc < hoy:
+                estado_ef = "Vencida"
+
+            if filtro == "Activas" and estado_ef != "Activa":
+                continue
+            if filtro == "Vencidas" and estado_ef != "Vencida":
+                continue
+            if filtro == "Convertidas" and estado_ef != "Convertida":
+                continue
+
+            codigo = f"PF-{int(id_pf):08d}"
+            cli_txt = str(cli or "").strip()
+            if not cli_txt or cli_txt.upper() == "VARIOS":
+                cli_txt = "Sin especificar"
+            if busq and busq not in f"{codigo.lower()} {cli_txt.lower()} {str(dni or '').lower()}":
+                continue
+
+            # Totales PEN/USD (compatibilidad con proformas antiguas que solo tienen 'total')
+            tot_pen = float(t_pen) if t_pen is not None else None
+            tot_usd = float(t_usd) if t_usd is not None else None
+            if tot_pen is None and tot_usd is None:
+                if str(moneda).upper() == "USD":
+                    tot_pen, tot_usd = 0.0, float(total or 0.0)
+                else:
+                    tot_pen, tot_usd = float(total or 0.0), 0.0
+            tot_pen = tot_pen or 0.0
+            tot_usd = tot_usd or 0.0
+
+            if estado_ef == "Activa":
+                restantes = (f_venc - hoy).days if f_venc else None
+                txt_b = "Activa" if restantes is None else (
+                    "Activa · vence hoy" if restantes == 0 else f"Activa · {restantes} día(s)"
+                )
+                badge = self._badge_pf(txt_b, "#DCFCE7", "#166534")
+            elif estado_ef == "Vencida":
+                badge = self._badge_pf("Vencida", "#FEE2E2", "#991B1B")
+            elif estado_ef == "Convertida":
+                badge = self._badge_pf(f"Convertida (Venta #{id_vta})" if id_vta else "Convertida", "#DBEAFE", "#1E40AF")
+            else:
+                badge = self._badge_pf(estado_ef, "#E2E8F0", "#334155")
+
+            acciones = [
+                ft.IconButton(
+                    ft.icons.PICTURE_AS_PDF, icon_color=ft.colors.RED_700, tooltip="Ver / Reimprimir PDF",
+                    data=(int(id_pf), codigo), on_click=self._click_pdf_proforma
+                )
+            ]
+            if estado_ef in ("Activa", "Vencida"):
+                acciones.append(ft.IconButton(
+                    ft.icons.SHOPPING_CART_CHECKOUT, icon_color=ft.colors.GREEN_700,
+                    tooltip="Cargar en POS / Convertir a Venta",
+                    data=(int(id_pf), codigo, estado_ef), on_click=self._click_cargar_pos_proforma
+                ))
+                if es_admin:
+                    acciones.append(ft.IconButton(
+                        ft.icons.BLOCK, icon_color=ft.colors.GREY_700, tooltip="Anular proforma (solo admin)",
+                        data=(int(id_pf), codigo), on_click=lambda e: self.anular_proforma(*e.control.data)
+                    ))
+
+            self.tabla_proformas.rows.append(ft.DataRow(cells=[
+                ft.DataCell(ft.Text(codigo, weight=ft.FontWeight.BOLD)),
+                ft.DataCell(ft.Text(f_emi.strftime("%d/%m/%Y") if f_emi else "-")),
+                ft.DataCell(ft.Text(f_venc.strftime("%d/%m/%Y") if f_venc else "-",
+                                    color="#991B1B" if estado_ef == "Vencida" else None)),
+                ft.DataCell(ft.Text(cli_txt, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
+                                    italic=(cli_txt == "Sin especificar"))),
+                ft.DataCell(ft.Text(f"S/ {tot_pen:.2f}")),
+                ft.DataCell(ft.Text(f"$ {tot_usd:.2f}")),
+                ft.DataCell(ft.Text(str(int(n_items or 0)))),
+                ft.DataCell(badge),
+                ft.DataCell(ft.Row(acciones, spacing=0)),
+            ]))
+            mostrados += 1
+
+        self.lbl_resumen_pf.value = f"{mostrados} proforma(s) — filtro: {filtro}"
+        if actualizar_pagina:
+            self.page.update()
+
+    def _click_pdf_proforma(self, e):
+        id_pf, codigo = e.control.data
+        try:
+            exportar_proforma_pdf(self.page, id_pf, codigo)
+        except Exception as ex:
+            self.page.open(ft.SnackBar(ft.Text(f"❌ Error al generar el PDF: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            self.page.update()
+
+    def _click_cargar_pos_proforma(self, e):
+        id_pf, codigo, estado_ef = e.control.data
+        if not callable(self.fn_cargar_proforma_pos):
+            self.page.open(ft.SnackBar(ft.Text("⛔ La terminal de ventas no está disponible.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            self.page.update()
+            return
+        if estado_ef != "Vencida":
+            self.fn_cargar_proforma_pos(id_pf)
+            return
+
+        def continuar(ev):
+            self.page.close(dlg)
+            self.fn_cargar_proforma_pos(id_pf)
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Proforma vencida", color="#B45309", weight=ft.FontWeight.BOLD),
+            content=ft.Text(
+                f"La proforma {codigo} ya superó su fecha de vigencia.\n"
+                "Los precios o el tipo de cambio pueden haber cambiado. "
+                "Puedes cargarla igualmente y usar 'Actualizar a precios actuales' en el POS.\n\n¿Deseas continuar?"
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda ev: self.page.close(dlg)),
+                ft.ElevatedButton("Cargar en POS", icon=ft.icons.SHOPPING_CART_CHECKOUT,
+                                  bgcolor="#B45309", color=ft.colors.WHITE, on_click=continuar)
+            ],
+            actions_alignment=ft.MainAxisAlignment.END
+        )
+        self.page.open(dlg)
+
+    def anular_proforma(self, id_pf, codigo):
+        if getattr(self.page, "rol_usuario", None) != "admin":
+            self.page.open(ft.SnackBar(ft.Text("⛔ Solo un administrador puede anular proformas.", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            self.page.update()
+            return
+
+        def confirmar(ev):
+            if getattr(self.page, "rol_usuario", None) != "admin":
+                self.page.close(dlg)
+                return
+            try:
+                with obtener_cursor(commit=True) as cursor:
+                    cursor.execute("SELECT COALESCE(estado, 'Activa') FROM proformas WHERE id = %s FOR UPDATE", (id_pf,))
+                    r = cursor.fetchone()
+                    if not r:
+                        raise ValueError("La proforma no existe.")
+                    if str(r[0]) == "Convertida":
+                        raise ValueError("No se puede anular una proforma ya convertida en venta.")
+                    cursor.execute("UPDATE proformas SET estado = 'Anulada' WHERE id = %s", (id_pf,))
+                self.page.close(dlg)
+                self.page.open(ft.SnackBar(ft.Text(f"Proforma {codigo} anulada.", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN_700))
+                self.cargar_proformas(actualizar_pagina=False)
+            except Exception as ex:
+                self.page.close(dlg)
+                self.page.open(ft.SnackBar(ft.Text(f"❌ {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+            self.page.update()
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Anular proforma", weight=ft.FontWeight.BOLD),
+            content=ft.Text(f"¿Confirmas anular la proforma {codigo}? Esta acción no afecta el inventario."),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda ev: self.page.close(dlg)),
+                ft.ElevatedButton("Anular", bgcolor=ft.colors.RED_700, color=ft.colors.WHITE, on_click=confirmar)
+            ],
+            actions_alignment=ft.MainAxisAlignment.END
+        )
+        self.page.open(dlg)
 
     # --- BÚSQUEDA DINÁMICA DE REPORTES EN MEMORIA (0 CONSULTAS SQL) ---
     def seleccionar_auto_reporte(self, nombre):

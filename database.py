@@ -678,32 +678,101 @@ def inicializar_tablas():
                     id INT AUTO_INCREMENT PRIMARY KEY,
                     id_cliente INT NULL DEFAULT NULL,
                     fecha_emision DATE NOT NULL,
+                    fecha_vencimiento DATE NULL DEFAULT NULL,
                     dias_vigencia INT NOT NULL DEFAULT 7,
                     total DECIMAL(12,2) NOT NULL DEFAULT 0.00,
-                    estado VARCHAR(30) DEFAULT 'Pendiente',
+                    total_pen DECIMAL(12,2) NULL DEFAULT NULL,
+                    total_usd DECIMAL(12,2) NULL DEFAULT NULL,
+                    moneda VARCHAR(10) DEFAULT 'PEN',
+                    estado VARCHAR(20) DEFAULT 'Activa',
+                    id_venta_convertida INT NULL DEFAULT NULL,
+                    cliente_nombre VARCHAR(200) NULL DEFAULT NULL,
+                    cliente_dni VARCHAR(20) NULL DEFAULT NULL,
+                    cliente_celular VARCHAR(30) NULL DEFAULT NULL,
+                    cliente_direccion VARCHAR(255) NULL DEFAULT NULL,
                     tipo_cambio DECIMAL(10,3) DEFAULT 3.750,
-                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    INDEX idx_proformas_estado_venc (estado, fecha_vencimiento)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             for sql_alter_prof in (
                 "ALTER TABLE proformas MODIFY COLUMN id_cliente INT NULL DEFAULT NULL",
                 "ALTER TABLE proformas ADD COLUMN tipo_cambio DECIMAL(10,3) DEFAULT 3.750",
+                "ALTER TABLE proformas ADD COLUMN fecha_vencimiento DATE NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN dias_vigencia INT DEFAULT 7",
+                "ALTER TABLE proformas ADD COLUMN estado VARCHAR(20) DEFAULT 'Activa'",
+                "ALTER TABLE proformas MODIFY COLUMN estado VARCHAR(20) DEFAULT 'Activa'",
+                "ALTER TABLE proformas ADD COLUMN id_venta_convertida INT NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN cliente_nombre VARCHAR(200) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN cliente_dni VARCHAR(20) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN cliente_celular VARCHAR(30) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN cliente_direccion VARCHAR(255) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN total_pen DECIMAL(12,2) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN total_usd DECIMAL(12,2) NULL DEFAULT NULL",
+                "ALTER TABLE proformas ADD COLUMN moneda VARCHAR(10) DEFAULT 'PEN'",
             ):
                 try:
                     cursor.execute(sql_alter_prof)
                 except Exception:
                     pass
+
+            try:
+                cursor.execute(
+                    """UPDATE proformas
+                       SET fecha_vencimiento = DATE_ADD(fecha_emision, INTERVAL COALESCE(dias_vigencia, 7) DAY)
+                       WHERE fecha_vencimiento IS NULL AND fecha_emision IS NOT NULL"""
+                )
+                cursor.execute(
+                    """UPDATE proformas
+                       SET estado = 'Activa'
+                       WHERE estado IS NULL OR TRIM(estado) IN ('', 'Pendiente')"""
+                )
+            except Exception as ex_mig_pf:
+                logger.warning("[AVISO] No se pudo normalizar vigencia/estado histórico de proformas: %s", ex_mig_pf)
+
+            try:
+                cursor.execute(
+                    """SELECT 1
+                       FROM information_schema.STATISTICS
+                       WHERE TABLE_SCHEMA = DATABASE()
+                         AND TABLE_NAME = 'proformas'
+                         AND INDEX_NAME = 'idx_proformas_estado_venc'
+                       LIMIT 1"""
+                )
+                if not cursor.fetchone():
+                    cursor.execute(
+                        "ALTER TABLE proformas ADD INDEX idx_proformas_estado_venc (estado, fecha_vencimiento)"
+                    )
+            except Exception as ex_idx_pf:
+                logger.warning("[AVISO] No se pudo verificar/crear idx_proformas_estado_venc: %s", ex_idx_pf)
+
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS detalle_proformas (
                     id INT AUTO_INCREMENT PRIMARY KEY,
                     id_proforma INT NOT NULL,
                     id_producto INT NOT NULL,
+                    tipo_empaque VARCHAR(60) DEFAULT 'Unidad',
+                    unidades_contenidas INT NOT NULL DEFAULT 1,
+                    moneda VARCHAR(10) DEFAULT 'PEN',
                     cantidad INT NOT NULL DEFAULT 1,
                     precio_unitario DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     subtotal DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    subtotal_pen DECIMAL(12,2) NULL DEFAULT NULL,
+                    subtotal_usd DECIMAL(12,2) NULL DEFAULT NULL,
                     INDEX idx_det_prof (id_proforma)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            for sql_alter_dp in (
+                "ALTER TABLE detalle_proformas ADD COLUMN tipo_empaque VARCHAR(60) DEFAULT 'Unidad'",
+                "ALTER TABLE detalle_proformas ADD COLUMN unidades_contenidas INT NOT NULL DEFAULT 1",
+                "ALTER TABLE detalle_proformas ADD COLUMN moneda VARCHAR(10) DEFAULT 'PEN'",
+                "ALTER TABLE detalle_proformas ADD COLUMN subtotal_pen DECIMAL(12,2) NULL DEFAULT NULL",
+                "ALTER TABLE detalle_proformas ADD COLUMN subtotal_usd DECIMAL(12,2) NULL DEFAULT NULL",
+            ):
+                try:
+                    cursor.execute(sql_alter_dp)
+                except Exception:
+                    pass
 
             # 12. TABLA: GASTOS (Egresos de Caja y Operativos)
             cursor.execute("""
@@ -759,7 +828,7 @@ def inicializar_tablas():
                     ex_idx_pagos
                 )
 
-            # 14. TABLA: CIERRES_CAJA (Arqueos y Cuadres Diarios)
+            # 14. TABLA: CIERRES_CAJA (Turnos, Aperturas, Arqueos y Cuadres Diarios)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS cierres_caja (
                     id_cierre INT AUTO_INCREMENT PRIMARY KEY,
@@ -774,15 +843,25 @@ def inicializar_tablas():
                     total_ventas_dolares DECIMAL(10,2) DEFAULT 0.00,
                     total_abonos_cobrados DECIMAL(10,2) DEFAULT 0.00,
                     total_gastos DECIMAL(10,2) DEFAULT 0.00,
+                    garantias_recibidas DECIMAL(10,2) DEFAULT 0.00,
+                    garantias_devueltas DECIMAL(10,2) DEFAULT 0.00,
                     efectivo_esperado DECIMAL(10,2) DEFAULT 0.00,
                     efectivo_real_conteo DECIMAL(10,2) DEFAULT 0.00,
                     diferencia DECIMAL(10,2) DEFAULT 0.00,
                     estado_cuadre VARCHAR(50) DEFAULT 'Exacto',
                     observaciones TEXT,
+                    estado VARCHAR(20) NOT NULL DEFAULT 'CERRADO',
+                    hora_apertura VARCHAR(20) DEFAULT NULL,
+                    hora_cierre VARCHAR(20) DEFAULT NULL,
+                    tipo_cambio_apertura DECIMAL(10,3) DEFAULT NULL,
+                    id_usuario_apertura INT NULL DEFAULT NULL,
+                    id_usuario_cierre INT NULL DEFAULT NULL,
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    INDEX idx_cierres_fecha (fecha)
+                    INDEX idx_cierres_fecha (fecha),
+                    INDEX idx_cierres_estado (estado)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            _asegurar_columnas_turno_caja(cursor)
 
             # 15. TABLA: HISTORIAL_INGRESOS (Kardex Físico de Mercadería)
             cursor.execute("""
@@ -802,3 +881,114 @@ def inicializar_tablas():
             print("[INFO] Esquema de Base de Datos verificado e inicializado correctamente.")
     except Exception as ex:
         print(f"[ERROR CRÍTICO] Fallo al inicializar tablas en MySQL: {ex}")
+
+
+def _asegurar_columnas_turno_caja(cursor):
+    """
+    Agrega de forma idempotente las columnas de apertura/cierre de turno en `cierres_caja`
+    preservando todos los registros históricos con `estado = 'CERRADO'`.
+    """
+    for sql_alter_cie in (
+        "ALTER TABLE cierres_caja ADD COLUMN garantias_recibidas DECIMAL(10,2) DEFAULT 0.00",
+        "ALTER TABLE cierres_caja ADD COLUMN garantias_devueltas DECIMAL(10,2) DEFAULT 0.00",
+        "ALTER TABLE cierres_caja ADD COLUMN estado VARCHAR(20) NOT NULL DEFAULT 'CERRADO'",
+        "ALTER TABLE cierres_caja ADD COLUMN hora_apertura VARCHAR(20) DEFAULT NULL",
+        "ALTER TABLE cierres_caja ADD COLUMN hora_cierre VARCHAR(20) DEFAULT NULL",
+        "ALTER TABLE cierres_caja ADD COLUMN tipo_cambio_apertura DECIMAL(10,3) DEFAULT NULL",
+        "ALTER TABLE cierres_caja ADD COLUMN id_usuario_apertura INT NULL DEFAULT NULL",
+        "ALTER TABLE cierres_caja ADD COLUMN id_usuario_cierre INT NULL DEFAULT NULL",
+    ):
+        try:
+            cursor.execute(sql_alter_cie)
+        except Exception:
+            pass
+
+    try:
+        cursor.execute(
+            "UPDATE cierres_caja SET estado = 'CERRADO' WHERE estado IS NULL OR TRIM(estado) = ''"
+        )
+    except Exception:
+        pass
+
+    try:
+        cursor.execute(
+            """SELECT 1
+               FROM information_schema.STATISTICS
+               WHERE TABLE_SCHEMA = DATABASE()
+                 AND TABLE_NAME = 'cierres_caja'
+                 AND INDEX_NAME = 'idx_cierres_estado'
+               LIMIT 1"""
+        )
+        if not cursor.fetchone():
+            cursor.execute("ALTER TABLE cierres_caja ADD INDEX idx_cierres_estado (estado)")
+    except Exception as ex_idx_cie:
+        logger.warning("[AVISO] No se pudo verificar/crear idx_cierres_estado: %s", ex_idx_cie)
+
+
+def obtener_caja_abierta(cursor=None, for_update: bool = False) -> dict | None:
+    """
+    Consulta en MySQL si existe un turno activo con `estado = 'ABIERTO'` en `cierres_caja`.
+    Retorna un diccionario con `id_cierre`, `fecha`, `hora`, `hora_apertura`, `monto_apertura`,
+    `tipo_cambio_apertura`, `usuario`, `id_usuario_apertura`, `estado`, o `None` si está cerrada.
+    Si se pasa `cursor`, reutiliza la transacción activa (con bloqueo `FOR UPDATE` opcional).
+    """
+    clausula_lock = " FOR UPDATE" if for_update else ""
+    sql_consulta = f"""
+        SELECT id_cierre,
+               fecha,
+               hora,
+               usuario,
+               COALESCE(monto_apertura, 0),
+               tipo_cambio_apertura,
+               COALESCE(hora_apertura, CAST(hora AS CHAR)),
+               id_usuario_apertura,
+               COALESCE(estado, 'CERRADO')
+        FROM cierres_caja
+        WHERE UPPER(TRIM(estado)) = 'ABIERTO'
+        ORDER BY id_cierre DESC
+        LIMIT 1{clausula_lock}
+    """
+
+    def _ejecutar_en_cursor(cur):
+        cur.execute(sql_consulta)
+        fila = cur.fetchone()
+        if not fila:
+            return None
+        tc_ap = None
+        if fila[5] is not None:
+            try:
+                val_tc = float(fila[5])
+                if val_tc > 0:
+                    tc_ap = round(val_tc, 3)
+            except (ValueError, TypeError):
+                tc_ap = None
+        return {
+            "id_cierre": int(fila[0]),
+            "fecha": fila[1],
+            "hora": fila[2],
+            "usuario": str(fila[3] or ""),
+            "monto_apertura": float(fila[4] or 0.0),
+            "tipo_cambio_apertura": tc_ap,
+            "hora_apertura": str(fila[6] or fila[2] or ""),
+            "id_usuario_apertura": int(fila[7]) if fila[7] is not None else None,
+            "estado": str(fila[8] or "ABIERTO"),
+        }
+
+    if cursor is not None:
+        return _ejecutar_en_cursor(cursor)
+
+    try:
+        with obtener_cursor() as cur_lectura:
+            return _ejecutar_en_cursor(cur_lectura)
+    except Exception as ex_cie:
+        if "1054" in str(ex_cie) or "Unknown column" in str(ex_cie):
+            try:
+                with obtener_cursor(commit=True) as cur_mig:
+                    _asegurar_columnas_turno_caja(cur_mig)
+                with obtener_cursor() as cur_retry:
+                    return _ejecutar_en_cursor(cur_retry)
+            except Exception as ex_mig_err:
+                logger.warning("Error migrando/consultando turno de caja: %s", ex_mig_err)
+                return None
+        logger.warning("Error consultando obtener_caja_abierta: %s", ex_cie)
+        return None

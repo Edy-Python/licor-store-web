@@ -4,7 +4,7 @@ import secrets
 import threading
 import flet as ft
 from num2words import num2words
-from database import obtener_cursor
+from database import obtener_cursor, obtener_caja_abierta
 from pdf_generator import exportar_ticket_pdf, exportar_proforma_pdf, monto_a_letras_moneda
 from time_service import ahora_local, fecha_local
 
@@ -263,6 +263,23 @@ class DataManager:
         return val
 
     @classmethod
+    def establecer_tc_memoria(cls, valor_tc: float):
+        """Actualiza DataManager.tc_actual en memoria de forma thread-safe cancelando timers pendientes."""
+        try:
+            val = round(float(valor_tc), 3)
+        except (ValueError, TypeError):
+            return
+        if val <= 0:
+            return
+        with cls._lock_tc:
+            if cls._timer_tc is not None:
+                cls._timer_tc.cancel()
+                cls._timer_tc = None
+            cls._tc_pendiente_bd = None
+        with cls._lock:
+            cls.tc_actual = val
+
+    @classmethod
     def recargar_configuracion(cls):
         cls.flush_tc_pendiente()
         try:
@@ -275,9 +292,12 @@ class DataManager:
                             if row[0] and str(row[0]).strip():
                                 cls.nombre_negocio = str(row[0]).strip().upper()
                             if row[1] is not None:
-                                tc_db = cls.parsear_tc_valido(row[1])
-                                if tc_db is not None:
-                                    cls.tc_actual = tc_db
+                                try:
+                                    tc_raw = round(float(row[1]), 3)
+                                    if tc_raw > 0:
+                                        cls.tc_actual = tc_raw
+                                except (ValueError, TypeError):
+                                    pass
                 except Exception:
                     cursor.execute("SELECT nombre_negocio FROM configuracion ORDER BY id ASC LIMIT 1")
                     row = cursor.fetchone()
@@ -904,9 +924,15 @@ class DataManager:
 
 
 class PosView(ft.Container):
-    def __init__(self, page: ft.Page):
+    def __init__(self, page: ft.Page, fn_ir_aperturar_caja=None):
         super().__init__()
         self.page = page
+        self.fn_ir_aperturar_caja = fn_ir_aperturar_caja
+        self.caja_abierta_actual = None
+        self.modo_proforma_activo = False
+        self.faltantes_stock_carrito = []
+        self.proforma_vinculada_id: int | None = None
+        self.proforma_vinculada_codigo = ""
         self.visible = True
         self.padding = 20
 
@@ -955,6 +981,7 @@ class PosView(ft.Container):
         DataManager.cargar_todo()
 
         self.construir_interfaz()
+        self.verificar_estado_caja(actualizar_pagina=False)
 
     def construir_interfaz(self):
         # 1. Inputs de Cliente (CRM Flexible Multimodal sin DNI obligatorio)
@@ -1315,7 +1342,7 @@ class PosView(ft.Container):
             ),
             actions=[
                 ft.TextButton("Cancelar", on_click=lambda e: self.page.close(self.dialogo_cobro)),
-                ft.ElevatedButton("Confirmar Venta", icon=ft.icons.CHECK, bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=self.confirmar_y_guardar_venta)
+                self._crear_boton_confirmar_venta_modal()
             ]
         )
 
@@ -1393,6 +1420,24 @@ class PosView(ft.Container):
             ], spacing=6, tight=True)
         )
 
+        self.btn_modo_proforma = ft.ElevatedButton(
+            "Modo Proforma (Sin límite de stock)",
+            icon=ft.icons.TOGGLE_OFF,
+            width=float('inf'),
+            height=40,
+            on_click=self.alternar_modo_proforma
+        )
+        self._refrescar_estilo_modo_proforma()
+        self.txt_alerta_stock_cobro = ft.Text("", size=11, color="#991B1B", weight=ft.FontWeight.BOLD)
+        self.alerta_stock_insuf_cobro = ft.Container(
+            visible=False,
+            padding=8,
+            bgcolor="#FEF2F2",
+            border=ft.border.all(1, "#DC2626"),
+            border_radius=8,
+            content=self.txt_alerta_stock_cobro
+        )
+
         self.panel_derecho = ft.Container(
             **self.estilo_tarjeta,
             content=ft.Column([
@@ -1404,13 +1449,11 @@ class PosView(ft.Container):
                 ft.Text("Subtotal ($):", size=13, color="#64748B"),
                 self.lbl_total_usd,
                 ft.Divider(color="#E2E8F0"),
-                ft.ElevatedButton(
-                    "Cobrar Ticket", icon=ft.icons.PAYMENTS,
-                    style=ft.ButtonStyle(bgcolor="#3B82F6", color=ft.colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
-                    width=float('inf'), height=55, on_click=self.procesar_venta
-                ),
+                self.alerta_stock_insuf_cobro,
+                self._crear_boton_cobrar_ticket(),
                 ft.Divider(color="#E2E8F0"),
                 ft.Text("Cotización / Proforma:", size=12, weight=ft.FontWeight.W_600, color="#64748B"),
+                self.btn_modo_proforma,
                 self.input_dias_vigencia,
                 ft.ElevatedButton(
                     "Generar Proforma", icon=ft.icons.DESCRIPTION_OUTLINED,
@@ -1421,14 +1464,137 @@ class PosView(ft.Container):
             ], spacing=5)
         )
 
-        self.content = ft.ResponsiveRow([
-            ft.Column([self.panel_izquierdo], col={"sm": 12, "md": 12, "lg": 8, "xl": 9}),
-            ft.Column([self.panel_derecho], col={"sm": 12, "md": 12, "lg": 4, "xl": 3})
-        ])
+        self.btn_ir_aperturar_caja = ft.ElevatedButton(
+            "Ir a Aperturar Caja",
+            icon=ft.icons.LOCK_OPEN_ROUNDED,
+            style=ft.ButtonStyle(
+                bgcolor="#DC2626",
+                color=ft.colors.WHITE,
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            height=40,
+            on_click=self._ir_a_aperturar_caja_click
+        )
+        self.banner_caja_cerrada = ft.Container(
+            visible=False,
+            padding=ft.padding.symmetric(horizontal=16, vertical=12),
+            bgcolor="#FEF2F2",
+            border=ft.border.all(1.5, "#DC2626"),
+            border_radius=12,
+            content=ft.Row([
+                ft.Icon(ft.icons.LOCK_CLOCK, color="#DC2626", size=26),
+                ft.Text(
+                    "CAJA CERRADA: Debe aperturar la caja y definir el Tipo de Cambio antes de realizar ventas",
+                    size=14,
+                    weight=ft.FontWeight.BOLD,
+                    color="#991B1B",
+                    expand=True
+                ),
+                self.btn_ir_aperturar_caja
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+        )
+
+        self.txt_banner_proforma = ft.Text("", size=14, weight=ft.FontWeight.BOLD, color="#1E3A8A", expand=True)
+        self.banner_proforma_activa = ft.Container(
+            visible=False,
+            padding=ft.padding.symmetric(horizontal=16, vertical=10),
+            bgcolor="#EFF6FF",
+            border=ft.border.all(1.5, "#2563EB"),
+            border_radius=12,
+            content=ft.Row([
+                ft.Icon(ft.icons.SWAP_HORIZ_ROUNDED, color="#2563EB", size=26),
+                self.txt_banner_proforma,
+                ft.OutlinedButton(
+                    "Actualizar a precios actuales", icon=ft.icons.PRICE_CHANGE_OUTLINED,
+                    on_click=self.actualizar_carrito_a_precios_actuales
+                ),
+                ft.TextButton(
+                    "Cancelar vinculación", icon=ft.icons.LINK_OFF,
+                    style=ft.ButtonStyle(color="#B91C1C"),
+                    on_click=self.cancelar_vinculacion_proforma
+                )
+            ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+        )
+
+        self.content = ft.Column([
+            self.banner_caja_cerrada,
+            self.banner_proforma_activa,
+            ft.ResponsiveRow([
+                ft.Column([self.panel_izquierdo], col={"sm": 12, "md": 12, "lg": 8, "xl": 9}),
+                ft.Column([self.panel_derecho], col={"sm": 12, "md": 12, "lg": 4, "xl": 3})
+            ])
+        ], spacing=12, tight=True)
 
         self._renderizar_botones_categorias()
         self.page.fn_actualizar_alertas_pos = self._actualizar_panel_alertas_vencimiento
         self._actualizar_panel_alertas_vencimiento(actualizar_pagina=False)
+
+    def _crear_boton_confirmar_venta_modal(self):
+        self.btn_confirmar_venta_modal = ft.ElevatedButton(
+            "Confirmar Venta",
+            icon=ft.icons.CHECK,
+            bgcolor=ft.colors.GREEN,
+            color=ft.colors.WHITE,
+            on_click=self.confirmar_y_guardar_venta
+        )
+        return self.btn_confirmar_venta_modal
+
+    def _crear_boton_cobrar_ticket(self):
+        self.btn_cobrar_ticket = ft.ElevatedButton(
+            "Cobrar Ticket",
+            icon=ft.icons.PAYMENTS,
+            style=ft.ButtonStyle(
+                bgcolor="#3B82F6",
+                color=ft.colors.WHITE,
+                shape=ft.RoundedRectangleBorder(radius=10)
+            ),
+            width=float('inf'),
+            height=55,
+            on_click=self.procesar_venta
+        )
+        return self.btn_cobrar_ticket
+
+    def _ir_a_aperturar_caja_click(self, e=None):
+        if callable(self.fn_ir_aperturar_caja):
+            self.fn_ir_aperturar_caja()
+
+    def verificar_estado_caja(self, actualizar_pagina: bool = True) -> dict | None:
+        """
+        Consulta obtener_caja_abierta() en MySQL, actualiza el banner superior de CAJA CERRADA,
+        habilita/deshabilita los botones de cobro (manteniendo catálogo y proformas operativos)
+        y sincroniza el Tipo de Cambio vigente en el POS.
+        """
+        caja = obtener_caja_abierta()
+        self.caja_abierta_actual = caja
+        abierta = (caja is not None)
+
+        if hasattr(self, "banner_caja_cerrada"):
+            self.banner_caja_cerrada.visible = not abierta
+        if hasattr(self, "btn_cobrar_ticket"):
+            self.btn_cobrar_ticket.disabled = not abierta
+            self.btn_cobrar_ticket.style = ft.ButtonStyle(
+                bgcolor="#3B82F6" if abierta else "#94A3B8",
+                color=ft.colors.WHITE,
+                shape=ft.RoundedRectangleBorder(radius=10)
+            )
+            self.btn_cobrar_ticket.tooltip = (
+                "Procesar cobro de la venta" if abierta else "Caja cerrada: debe aperturar caja antes de vender"
+            )
+        if hasattr(self, "btn_confirmar_venta_modal"):
+            self.btn_confirmar_venta_modal.disabled = not abierta
+
+        if hasattr(self, "input_tipo_cambio"):
+            tc_mem = float(DataManager.tc_actual or 3.75)
+            if tc_mem > 0:
+                nuevo_tc_str = f"{round(tc_mem, 3):.3f}"
+                if self.input_tipo_cambio.value != nuevo_tc_str:
+                    self.input_tipo_cambio.value = nuevo_tc_str
+                    if self.tabla_carrito.rows or self.producto_pos_actual:
+                        self.recalcular_carrito_por_tc(actualizar_pagina=False)
+
+        if actualizar_pagina and self.page:
+            self.page.update()
+        return caja
 
     def _actualizar_panel_alertas_vencimiento(self, actualizar_pagina: bool = False):
         """Renderiza desde memoria (0 SQL) el panel compacto de alertas de vencimiento en la esquina inferior derecha."""
@@ -1526,7 +1692,7 @@ class PosView(ft.Container):
         self.input_tipo_cambio.value = DataManager.formatear_tc(tc_final)
         self.recalcular_carrito_por_tc()
 
-    def recalcular_carrito_por_tc(self, e=None):
+    def recalcular_carrito_por_tc(self, e=None, actualizar_pagina: bool = True):
         """
         Recálculo reactivo al modificar el Tipo de Cambio (TC):
         - En on_change: actualiza DataManager.tc_actual al instante y programa guardado con debounce (~0.6 s).
@@ -1559,7 +1725,7 @@ class PosView(ft.Container):
                     cant_b = 1
                 lotes_combo_tc.setdefault(str(batch_id_tc), []).append((fila, cant_b, meta))
 
-            if meta.get("convertido_por_tc") is True and meta.get("subtotal_editado_manual") is False:
+            if meta.get("convertido_por_tc") is True and meta.get("subtotal_editado_manual") is False and not meta.get("precio_cotizado_fijo", False):
                 precio_base_usd = float(meta.get("precio_base_usd", 0.0))
                 try:
                     cant = int(fila.cells[4].content.value)
@@ -1599,7 +1765,7 @@ class PosView(ft.Container):
                     f_lote.cells[6].content.value = f"{sub_l:.2f}"
 
         self.recalcular_surtidos(actualizar_pagina=False)
-        self.actualizar_totales(actualizar_pagina=True)
+        self.actualizar_totales(actualizar_pagina=actualizar_pagina)
 
     def cambiar_switch_precio_caja(self, e=None):
         """Recalcula precios de unidades y grupos surtidos en el carrito al activar/desactivar 'Forzar Precio por Caja'."""
@@ -1686,7 +1852,11 @@ class PosView(ft.Container):
             surtido_aplicado = bool(cumple_surtido_grupo or cumple_forzar_caja)
             meta["surtido_aplicado"] = surtido_aplicado
 
-            if not meta.get("subtotal_editado_manual", False):
+            if meta.get("precio_cotizado_fijo", False):
+                convertido_por_tc = False
+                precio_base_usd = 0.0
+                meta["surtido_aplicado"] = surtido_aplicado = False
+            elif not meta.get("subtotal_editado_manual", False):
                 if surtido_aplicado:
                     base_pen = round(p_caja_s / unidades_por_caja, 2) if p_caja_s > 0 else 0.00
                     base_usd = round(p_caja_d / unidades_por_caja, 2) if p_caja_d > 0 else 0.00
@@ -2406,6 +2576,10 @@ class PosView(ft.Container):
         t_usd = sum(self._leer_monto_celda(row.cells[7]) for row in self.tabla_carrito.rows)
         self.lbl_total_pen.value = f"S/ {t_pen:.2f}"
         self.lbl_total_usd.value = f"$ {t_usd:.2f}"
+        try:
+            self._actualizar_badges_stock_carrito()
+        except Exception as ex_badge:
+            logger.warning("No se pudo actualizar indicadores de stock: %s", ex_badge)
         if actualizar_pagina:
             self.page.update()
 
@@ -2435,7 +2609,7 @@ class PosView(ft.Container):
 
             factor_f = self._obtener_unidades_fila(fila)
 
-            if delta > 0:
+            if delta > 0 and not self.modo_proforma_activo:
                 prod_mem = DataManager.obtener_producto_por_id(id_f)
                 if prod_mem:
                     st_bd = prod_mem["stock"]
@@ -2605,7 +2779,7 @@ class PosView(ft.Container):
                 if int(r.cells[0].content.content.value) == id_prod
             )
 
-            if (unidades_en_carrito + unidades_solicitadas) > stock_prod:
+            if not self.modo_proforma_activo and (unidades_en_carrito + unidades_solicitadas) > stock_prod:
                 self.page.open(ft.SnackBar(
                     ft.Text(f"⚠️ Stock insuficiente para '{nombre}'. Disponible: {stock_prod}, en carrito: {unidades_en_carrito}, solicitado: {unidades_solicitadas}"),
                     bgcolor=ft.colors.RED,
@@ -2625,6 +2799,7 @@ class PosView(ft.Container):
                         and r.cells[3].content.value == etiqueta_tipo
                         and meta_r.get("moneda_origen", moneda) == moneda
                         and not meta_r.get("subtotal_editado_manual", False)
+                        and not meta_r.get("precio_cotizado_fijo", False)
                     ):
                         p_actual = float(r.cells[5].content.value)
                         if empaque_nombre == "Unidad" or abs(p_actual - precio_final) < 0.001:
@@ -2746,7 +2921,7 @@ class PosView(ft.Container):
 
     def cambiar_cant_surtidor(self, item, delta):
         nueva_cant = item["cant"] + delta
-        if 0 <= nueva_cant <= item["stock"]:
+        if nueva_cant >= 0 and (self.modo_proforma_activo or nueva_cant <= item["stock"]):
             if delta > 0 and self.surtidor_estado["seleccionadas"] >= self.surtidor_estado["requeridas"]:
                 return
             item["cant"] = nueva_cant
@@ -2756,7 +2931,7 @@ class PosView(ft.Container):
     def llenar_cant_surtidor(self, item):
         faltante = self.surtidor_estado["requeridas"] - self.surtidor_estado["seleccionadas"]
         if faltante > 0:
-            posible = min(faltante, item["stock"] - item["cant"])
+            posible = faltante if self.modo_proforma_activo else min(faltante, item["stock"] - item["cant"])
             if posible > 0:
                 item["cant"] += posible
                 item["text_cant"].value = str(item["cant"])
@@ -3029,9 +3204,10 @@ class PosView(ft.Container):
             gar_mon = self.dropdown_moneda_garantia.value or "PEN"
 
             condicion = self.condicion_cobro_estado
+            es_contado = str(condicion or "").strip().lower() == "contado"
             total_pagado_pen = round(ef + yp + tr + ta, 2)
 
-            if condicion == "Crédito":
+            if not es_contado:
                 tc_act = self._obtener_tc_actual()
                 # La garantía es en custodia y NUNCA resta la deuda del cliente
                 if t_usd > 0 and t_pen == 0:
@@ -3116,11 +3292,43 @@ class PosView(ft.Container):
             pass
 
     def procesar_venta(self, e):
+        caja_act = self.verificar_estado_caja(actualizar_pagina=False)
+        if not caja_act:
+            self.page.open(
+                ft.SnackBar(
+                    ft.Text(
+                        "⛔ CAJA CERRADA: Debe aperturar la caja y definir el Tipo de Cambio antes de realizar ventas.",
+                        color=ft.colors.WHITE,
+                        weight=ft.FontWeight.BOLD
+                    ),
+                    bgcolor=ft.colors.RED
+                )
+            )
+            self.page.update()
+            return
         if not self.tabla_carrito.rows:
             self.page.open(ft.SnackBar(ft.Text("⛔ El carrito está vacío.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.RED))
             return
         t_pen = sum(self._leer_monto_celda(row.cells[6]) for row in self.tabla_carrito.rows)
         t_usd = sum(self._leer_monto_celda(row.cells[7]) for row in self.tabla_carrito.rows)
+
+        try:
+            with obtener_cursor() as cur_chk:
+                faltantes_bd = self._faltantes_stock_bd(cur_chk, bloquear=False)
+        except Exception:
+            faltantes_bd = self._faltantes_stock_carrito()
+        if faltantes_bd:
+            self._actualizar_badges_stock_carrito()
+            self.page.open(ft.SnackBar(
+                ft.Text(
+                    "⛔ No se puede cobrar: stock insuficiente en\n" + self._texto_faltantes(faltantes_bd)
+                    + "\nAjuste las cantidades o genere una Proforma.",
+                    color=ft.colors.WHITE, weight=ft.FontWeight.BOLD
+                ),
+                bgcolor=ft.colors.RED, duration=7000
+            ))
+            self.page.update()
+            return
 
         txt_resumen = f"Total a cobrar: S/ {t_pen:.2f}"
         if t_usd > 0:
@@ -3148,7 +3356,144 @@ class PosView(ft.Container):
         self.calcular_vuelto(actualizar_pagina=False)
         self.page.open(self.dialogo_cobro)
 
-    def generar_proforma(self, e):
+    # --- MODO PROFORMA (SIN LÍMITE DE STOCK) Y CONTROL DE STOCK DEL CARRITO ---
+    def _refrescar_estilo_modo_proforma(self):
+        activo = self.modo_proforma_activo
+        self.btn_modo_proforma.text = (
+            "✔ Modo Proforma ACTIVO (Sin límite de stock)" if activo else "Modo Proforma (Sin límite de stock)"
+        )
+        self.btn_modo_proforma.icon = ft.icons.TOGGLE_ON if activo else ft.icons.TOGGLE_OFF
+        self.btn_modo_proforma.style = ft.ButtonStyle(
+            bgcolor="#B45309" if activo else "#E2E8F0",
+            color=ft.colors.WHITE if activo else "#334155",
+            shape=ft.RoundedRectangleBorder(radius=10)
+        )
+        self.btn_modo_proforma.tooltip = (
+            "Activo: puedes cotizar productos sin stock. El cobro de ventas sigue bloqueado si falta stock."
+            if activo else "Activa para cotizar productos con stock 0 o mayor al disponible"
+        )
+
+    def alternar_modo_proforma(self, e=None):
+        self.modo_proforma_activo = not self.modo_proforma_activo
+        self._refrescar_estilo_modo_proforma()
+        self.actualizar_totales(actualizar_pagina=False)
+        self.page.open(ft.SnackBar(
+            ft.Text(
+                "Modo Proforma activo: puedes agregar productos sin stock (solo cotización)."
+                if self.modo_proforma_activo else
+                "Modo Proforma desactivado: se vuelve a respetar el stock disponible.",
+                color=ft.colors.WHITE, weight=ft.FontWeight.BOLD
+            ),
+            bgcolor="#B45309" if self.modo_proforma_activo else "#334155",
+            duration=2500
+        ))
+        self.page.update()
+
+    def _requeridos_carrito(self) -> dict:
+        """Agrupa por id_producto las unidades totales requeridas por TODAS las filas del carrito."""
+        req: dict[int, list] = {}
+        for row in self.tabla_carrito.rows:
+            try:
+                id_p = int(row.cells[0].content.content.value)
+                cant = int(row.cells[4].content.value)
+            except Exception:
+                continue
+            meta = row.data if (hasattr(row, "data") and isinstance(row.data, dict)) else {}
+            prod_mem = DataManager.obtener_producto_por_id(id_p)
+            nombre = str(meta.get("nombre_producto") or (prod_mem["nombre"] if prod_mem else f"ID {id_p}"))
+            ent = req.setdefault(id_p, [nombre, 0])
+            ent[1] += self._obtener_unidades_fila(row) * cant
+        return req
+
+    def _faltantes_stock_carrito(self) -> list[tuple[int, str, int, int]]:
+        """Lista (id, nombre, disponible, requerido) de productos del carrito sin stock suficiente (caché en memoria)."""
+        faltantes = []
+        for id_p, (nombre, req_u) in self._requeridos_carrito().items():
+            prod_mem = DataManager.obtener_producto_por_id(id_p)
+            disp = int(prod_mem["stock"]) if prod_mem else 0
+            if req_u > disp:
+                faltantes.append((id_p, nombre, disp, req_u))
+        return faltantes
+
+    @staticmethod
+    def _texto_faltantes(faltantes) -> str:
+        return "\n".join(f"• {n}: disponible {d}, solicitado {r}" for _, n, d, r in faltantes)
+
+    def _actualizar_badges_stock_carrito(self):
+        """Chip rojo por fila cuando el producto no tiene stock suficiente + alerta sobre el botón de cobrar."""
+        req = self._requeridos_carrito()
+        faltantes = self._faltantes_stock_carrito()
+        self.faltantes_stock_carrito = faltantes
+        mapa_falt = {f[0]: f for f in faltantes}
+        for row in self.tabla_carrito.rows:
+            try:
+                id_p = int(row.cells[0].content.content.value)
+                contenedor = row.cells[1].content
+                if not isinstance(contenedor.content, ft.Column):
+                    contenedor.content = ft.Column([contenedor.content], spacing=2, tight=True)
+                col = contenedor.content
+                meta = row.data if (hasattr(row, "data") and isinstance(row.data, dict)) else None
+                if meta is None:
+                    continue
+                badge = meta.get("badge_sin_stock")
+                if id_p in mapa_falt:
+                    _, _, disp, req_u = mapa_falt[id_p]
+                    txt = f"⛔ Sin stock: disp. {disp}" if disp <= 0 else f"⛔ Sin stock suf.: disp. {disp} / req. {req_u}"
+                    if badge is None:
+                        badge = ft.Container(
+                            padding=ft.padding.symmetric(horizontal=6, vertical=1),
+                            bgcolor="#FEE2E2",
+                            border=ft.border.all(1, "#DC2626"),
+                            border_radius=4,
+                            content=ft.Text("", size=10, color="#991B1B", weight=ft.FontWeight.BOLD)
+                        )
+                        meta["badge_sin_stock"] = badge
+                    badge.content.value = txt
+                    if badge not in col.controls:
+                        col.controls.append(badge)
+                elif badge is not None and badge in col.controls:
+                    col.controls.remove(badge)
+            except Exception:
+                continue
+
+        if hasattr(self, "alerta_stock_insuf_cobro"):
+            if faltantes:
+                self.txt_alerta_stock_cobro.value = (
+                    "⛔ No se puede vender: stock insuficiente\n" + self._texto_faltantes(faltantes)
+                    + "\n(Puedes generar una Proforma)"
+                )
+                self.alerta_stock_insuf_cobro.visible = True
+            else:
+                self.alerta_stock_insuf_cobro.visible = False
+
+    def _faltantes_stock_bd(self, cursor, bloquear: bool = False) -> list[tuple[int, str, int, int]]:
+        """Verifica en MySQL (opcionalmente FOR UPDATE) el stock agregado por producto del carrito."""
+        faltantes = []
+        for id_p, (nombre, req_u) in self._requeridos_carrito().items():
+            cursor.execute(
+                "SELECT nombre, stock FROM productos WHERE id_producto = %s" + (" FOR UPDATE" if bloquear else ""),
+                (id_p,)
+            )
+            r = cursor.fetchone()
+            disp = int(r[1] or 0) if r else 0
+            nom = str(r[0]) if (r and r[0]) else nombre
+            if req_u > disp:
+                faltantes.append((id_p, nom, disp, req_u))
+        return faltantes
+
+    # --- GENERAR PROFORMA (DIÁLOGO DE VIGENCIA + CLIENTE OPCIONAL) ---
+    def _actualizar_texto_fecha_limite_pf(self, e=None):
+        txt = (self.dlg_pf_dias.value or "").strip()
+        if txt.isdigit() and int(txt) > 0:
+            f_lim = fecha_local() + datetime.timedelta(days=int(txt))
+            self.dlg_pf_lbl_fecha.value = f"Vence el: {f_lim.strftime('%d/%m/%Y')}"
+        else:
+            self.dlg_pf_lbl_fecha.value = "Ingrese un plazo válido (días ≥ 1)"
+        if e is not None:
+            self.page.update()
+
+    def generar_proforma(self, e=None):
+        """Abre el diálogo breve de vigencia/cliente. El guardado real ocurre en confirmar_guardar_proforma."""
         if not self.tabla_carrito.rows:
             self.page.open(ft.SnackBar(
                 ft.Text("⛔ El carrito está vacío para generar una proforma.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD),
@@ -3156,21 +3501,89 @@ class PosView(ft.Container):
             ))
             return
 
+        dias_ini = (self.input_dias_vigencia.value or "").strip()
+        if not (dias_ini.isdigit() and int(dias_ini) > 0):
+            dias_ini = "7"
+        self.dlg_pf_dias = ft.TextField(
+            label="Vigencia (días)", value=dias_ini, width=150, dense=True,
+            keyboard_type=ft.KeyboardType.NUMBER, input_filter=ft.NumbersOnlyInputFilter(),
+            on_change=self._actualizar_texto_fecha_limite_pf
+        )
+        self.dlg_pf_lbl_fecha = ft.Text("", size=12, color="#475569", weight=ft.FontWeight.W_600)
+        self.dlg_pf_dni = ft.TextField(label="DNI / RUC (opcional)", value=(self.input_dni.value or ""), dense=True)
+        self.dlg_pf_nombre = ft.TextField(label="Nombre / Razón Social (opcional)", value=(self.input_cliente.value or ""), dense=True)
+        self.dlg_pf_cel = ft.TextField(label="Celular (opcional)", value=(self.input_celular.value or ""), dense=True)
+        self.dlg_pf_dir = ft.TextField(label="Dirección (opcional)", value=(self.input_direccion.value or ""), dense=True)
+        self._actualizar_texto_fecha_limite_pf()
+
+        aviso_sin_stock = ft.Container(
+            visible=bool(self._faltantes_stock_carrito()),
+            padding=8, bgcolor="#FEF3C7", border_radius=6,
+            content=ft.Text(
+                "Hay ítems sin stock suficiente. La proforma NO descuenta inventario; "
+                "para convertirla en venta se exigirá stock real.",
+                size=11, color="#92400E"
+            )
+        )
+        self.btn_guardar_proforma = ft.ElevatedButton(
+            "Generar Proforma", icon=ft.icons.DESCRIPTION_OUTLINED,
+            style=ft.ButtonStyle(bgcolor="#0F172A", color=ft.colors.WHITE),
+            on_click=self.confirmar_guardar_proforma
+        )
+        self.dialogo_generar_proforma = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("Generar Proforma", weight=ft.FontWeight.BOLD),
+            content=ft.Container(
+                width=380,
+                content=ft.Column([
+                    aviso_sin_stock,
+                    ft.Row([self.dlg_pf_dias, self.dlg_pf_lbl_fecha], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    ft.Text("Datos preliminares del cliente (opcionales)", size=12, color="#64748B"),
+                    self.dlg_pf_dni, self.dlg_pf_nombre, self.dlg_pf_cel, self.dlg_pf_dir
+                ], tight=True, spacing=8, scroll=ft.ScrollMode.AUTO)
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda ev: self.page.close(self.dialogo_generar_proforma)),
+                self.btn_guardar_proforma
+            ],
+            actions_alignment=ft.MainAxisAlignment.END
+        )
+        self.page.open(self.dialogo_generar_proforma)
+
+    def confirmar_guardar_proforma(self, e):
+        txt_dias = (self.dlg_pf_dias.value or "").strip()
+        if not (txt_dias.isdigit() and 1 <= int(txt_dias) <= 365):
+            self.page.open(ft.SnackBar(
+                ft.Text("⛔ La vigencia debe ser un número de días entre 1 y 365.", color=ft.colors.WHITE, weight=ft.FontWeight.BOLD),
+                bgcolor=ft.colors.RED
+            ))
+            return
+        dias_vigencia = int(txt_dias)
+
         e.control.disabled = True
         e.control.text = "Generando..."
         self.page.update()
 
         try:
-            t_pen = sum(self._leer_monto_celda(row.cells[6]) for row in self.tabla_carrito.rows)
-            t_usd = sum(self._leer_monto_celda(row.cells[7]) for row in self.tabla_carrito.rows)
-            total_proforma = t_pen if t_pen > 0 else t_usd
+            # Traspasa los datos opcionales del diálogo a los campos de cliente del POS
+            self.input_dias_vigencia.value = str(dias_vigencia)
+            self.input_dni.value = (self.dlg_pf_dni.value or "").strip()
+            self.input_cliente.value = (self.dlg_pf_nombre.value or "").strip()
+            self.input_celular.value = (self.dlg_pf_cel.value or "").strip()
+            self.input_direccion.value = (self.dlg_pf_dir.value or "").strip() or "Tacna"
+            self.page.close(self.dialogo_generar_proforma)
 
-            dias_str = self.input_dias_vigencia.value.strip() if self.input_dias_vigencia.value else "7"
-            dias_vigencia = int(dias_str) if dias_str.isdigit() and int(dias_str) > 0 else 7
+            t_pen = round(sum(self._leer_monto_celda(row.cells[6]) for row in self.tabla_carrito.rows), 2)
+            t_usd = round(sum(self._leer_monto_celda(row.cells[7]) for row in self.tabla_carrito.rows), 2)
+            total_proforma = t_pen if t_pen > 0 else t_usd
+            moneda_pf = "PEN" if (t_pen > 0 and t_usd <= 0) else ("USD" if (t_usd > 0 and t_pen <= 0) else "MIX")
             tc_proforma = self._obtener_tc_actual()
 
             dt_operacion = ahora_local()
+            fecha_emision_pf = dt_operacion.date()
+            fecha_venc_pf = fecha_emision_pf + datetime.timedelta(days=dias_vigencia)
 
+            nombre_pf_opc = (self.input_cliente.value or "").strip() or None
             cel_proforma = (self.input_celular.value or "").strip()
             with obtener_cursor(commit=True) as cursor:
                 id_cliente, tipo_doc_pr, dni_pr, nom_pr, dir_pr = self._guardar_o_actualizar_cliente_crm(cursor)
@@ -3178,16 +3591,18 @@ class PosView(ft.Container):
                 try:
                     cursor.execute(
                         """INSERT INTO proformas
-                           (id_cliente, fecha_emision, dias_vigencia, total, estado, tipo_cambio)
-                           VALUES (%s, %s, %s, %s, %s, %s)""",
-                        (id_cliente, dt_operacion.date(), dias_vigencia, total_proforma, "Pendiente", tc_proforma)
+                           (id_cliente, fecha_emision, dias_vigencia, fecha_vencimiento, total, total_pen, total_usd, moneda,
+                            estado, tipo_cambio, cliente_nombre, cliente_dni, cliente_celular, cliente_direccion)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'Activa', %s, %s, %s, %s, %s)""",
+                        (id_cliente, fecha_emision_pf, dias_vigencia, fecha_venc_pf, total_proforma, t_pen, t_usd, moneda_pf,
+                         tc_proforma, nombre_pf_opc, (dni_pr or None), (cel_proforma or None), (dir_pr or None))
                     )
                 except Exception:
                     cursor.execute(
                         """INSERT INTO proformas
                            (id_cliente, fecha_emision, dias_vigencia, total, estado)
                            VALUES (%s, %s, %s, %s, %s)""",
-                        (id_cliente, dt_operacion.date(), dias_vigencia, total_proforma, "Pendiente")
+                        (id_cliente, fecha_emision_pf, dias_vigencia, total_proforma, "Activa")
                     )
                 id_proforma = cursor.lastrowid
                 codigo_proforma = f"PF-{id_proforma:08d}"
@@ -3227,15 +3642,26 @@ class PosView(ft.Container):
 
                     items_cotizacion.append([nom_p, cant, empaque_lbl, p_unit, sub_pen, sub_usd])
 
-                    cursor.execute(
-                        """INSERT INTO detalle_proformas
-                           (id_proforma, id_producto, cantidad, precio_unitario, subtotal)
-                           VALUES (%s, %s, %s, %s, %s)""",
-                        (id_proforma, id_prod, cant, p_unit, subtotal_fila)
-                    )
+                    moneda_det = "USD" if (self._leer_monto_celda(row.cells[7]) > 0 and self._leer_monto_celda(row.cells[6]) <= 0) else "PEN"
+                    try:
+                        cursor.execute(
+                            """INSERT INTO detalle_proformas
+                               (id_proforma, id_producto, cantidad, precio_unitario, subtotal,
+                                tipo_empaque, unidades_contenidas, moneda, subtotal_pen, subtotal_usd)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                            (id_proforma, id_prod, cant, p_unit, subtotal_fila,
+                             empaque_lbl, self._obtener_unidades_fila(row), moneda_det, sub_pen, sub_usd)
+                        )
+                    except Exception:
+                        cursor.execute(
+                            """INSERT INTO detalle_proformas
+                               (id_proforma, id_producto, cantidad, precio_unitario, subtotal)
+                               VALUES (%s, %s, %s, %s, %s)""",
+                            (id_proforma, id_prod, cant, p_unit, subtotal_fila)
+                        )
 
             DataManager.recargar_clientes()
-            vendedor_cot = str(getattr(self.page, "nombre_usuario", "") or "ADMIN").strip().upper() or "ADMIN"
+            vendedor_cot = str(getattr(self.page, "nombre_usuario", "") or "").strip().upper() or "ADMIN"
             exportar_proforma_pdf(
                 self.page,
                 id_proforma,
@@ -3247,8 +3673,16 @@ class PosView(ft.Container):
                 cliente_datos=(tipo_doc_pr, dni_pr, nom_pr, cel_proforma, dir_pr)
             )
 
+            # Limpieza del carrito tras guardar (la proforma no descuenta stock)
+            self.tabla_carrito.rows.clear()
+            self._limpiar_vinculacion_proforma()
+            self.producto_pos_actual = None
+            self._cargar_empaques_producto_pos(None, actualizar_pagina=False)
+            self.limpiar_campos_cliente()
+            self.actualizar_totales(actualizar_pagina=False)
+
         except Exception as ex:
-            print(f"Error generando proforma: {ex}")
+            logger.exception("Error generando proforma: %s", ex)
             self.page.open(ft.SnackBar(
                 ft.Text(f"❌ Error al generar la proforma: {ex}", color=ft.colors.WHITE),
                 bgcolor=ft.colors.RED, duration=4000
@@ -3257,6 +3691,237 @@ class PosView(ft.Container):
             e.control.disabled = False
             e.control.text = "Generar Proforma"
             self.page.update()
+
+    # --- CONVERSIÓN EDITABLE DE PROFORMA A NOTA DE VENTA ---
+    def _construir_fila_carrito_cotizada(self, id_prod: int, nombre: str, pres: str, etiqueta: str,
+                                         nombre_empaque: str, unidades: int, cant: int, p_unit: float,
+                                         moneda: str) -> ft.DataRow:
+        prod = DataManager.obtener_producto_por_id(id_prod)
+        sub = round(p_unit * cant, 2)
+        sub_pen = sub if moneda == "PEN" else 0.00
+        sub_usd = sub if moneda == "USD" else 0.00
+        inp_sub_pen = self.crear_input_subtotal_fila(sub_pen, "PEN")
+        inp_sub_usd = self.crear_input_subtotal_fila(sub_usd, "USD")
+        fila = ft.DataRow(
+            data={
+                "id_producto": id_prod,
+                "nombre_producto": nombre,
+                "nombre_empaque": nombre_empaque,
+                "unidades_contenidas": max(1, int(unidades or 1)),
+                "grupo_surtido": str(prod.get("grupo_surtido") or "").strip().upper() if prod else "",
+                "unidades_por_caja": max(1, int(prod.get("unidades_por_caja", 1) or 1)) if prod else 1,
+                "precio_unitario_normal_s": float(prod["precio_uni_pen"]) if prod else 0.0,
+                "precio_unitario_normal_d": float(prod["precio_uni_usd"]) if prod else 0.0,
+                "precio_caja_s": float(prod.get("precio_caja_s", 0.0)) if prod else 0.0,
+                "precio_caja_d": float(prod.get("precio_caja_d", 0.0)) if prod else 0.0,
+                "surtido_aplicado": False,
+                "moneda_origen": moneda,
+                "convertido_por_tc": False,
+                "tc_aplicado": None,
+                "precio_base_usd": 0.0,
+                "subtotal_editado_manual": False,
+                "precio_cotizado_fijo": True,
+                "lbl_badge_tc": None
+            },
+            cells=[
+                ft.DataCell(ft.Container(content=ft.Text(str(id_prod).zfill(3)), width=30)),
+                ft.DataCell(ft.Container(content=ft.Text(str(nombre), size=12, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS), width=175)),
+                ft.DataCell(ft.Text(str(pres))),
+                ft.DataCell(ft.Text(etiqueta)),
+                ft.DataCell(ft.Text(str(cant))),
+                ft.DataCell(ft.Text(f"{p_unit:.2f}", tooltip="Precio cotizado en la proforma")),
+                ft.DataCell(inp_sub_pen),
+                ft.DataCell(inp_sub_usd)
+            ]
+        )
+        inp_sub_pen.data = fila
+        inp_sub_usd.data = fila
+        btn_menos = ft.IconButton(icon=ft.icons.REMOVE_CIRCLE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.ORANGE_800, tooltip="Restar 1", data=fila, on_click=lambda ev: self.cambiar_cant_carrito(ev.control.data, -1))
+        btn_mas = ft.IconButton(icon=ft.icons.ADD_CIRCLE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.GREEN_800, tooltip="Sumar 1", data=fila, on_click=lambda ev: self.cambiar_cant_carrito(ev.control.data, 1))
+        btn_eliminar = ft.IconButton(icon=ft.icons.DELETE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.RED_600, tooltip="Eliminar", data=fila, on_click=lambda ev: self.eliminar_fila(ev.control.data))
+        fila.cells.append(ft.DataCell(ft.Row([btn_menos, btn_mas, btn_eliminar], spacing=2)))
+        return fila
+
+    def cargar_proforma_en_carrito(self, id_proforma: int) -> bool:
+        """Carga una proforma (cabecera + detalle) en el carrito del POS, editable antes de facturar."""
+        try:
+            id_proforma = int(id_proforma)
+            with obtener_cursor() as cursor:
+                cursor.execute("""
+                    SELECT pr.id, COALESCE(NULLIF(TRIM(pr.estado), ''), 'Activa'),
+                           COALESCE(NULLIF(TRIM(pr.cliente_nombre), ''), NULLIF(c.nombre_razon_social, ''), c.nombre, ''),
+                           COALESCE(NULLIF(TRIM(pr.cliente_dni), ''), NULLIF(c.numero_documento, ''), ''),
+                           COALESCE(NULLIF(TRIM(pr.cliente_celular), ''), c.celular, ''),
+                           COALESCE(NULLIF(TRIM(pr.cliente_direccion), ''), c.direccion, ''),
+                           COALESCE(pr.moneda, 'PEN'), pr.total_pen, pr.total_usd
+                    FROM proformas pr
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    WHERE pr.id = %s
+                """, (id_proforma,))
+                cab = cursor.fetchone()
+                if not cab:
+                    raise ValueError(f"No se encontró la proforma #{id_proforma}.")
+                estado_pf = str(cab[1])
+                if estado_pf in ("Convertida", "Anulada"):
+                    raise ValueError(f"La proforma PF-{id_proforma:08d} está {estado_pf} y no puede cargarse.")
+
+                mon_cab = str(cab[6] or "PEN").upper()
+                t_pen_cab = float(cab[7] or 0.0) if cab[7] is not None else None
+                mon_legacy = "USD" if (mon_cab == "USD" or (t_pen_cab is not None and t_pen_cab <= 0 and float(cab[8] or 0) > 0)) else "PEN"
+
+                try:
+                    cursor.execute("""
+                        SELECT dp.id_producto, p.nombre, p.presentacion, dp.cantidad, dp.precio_unitario,
+                               COALESCE(NULLIF(TRIM(dp.tipo_empaque), ''), 'Unidad'),
+                               COALESCE(dp.unidades_contenidas, 1), dp.moneda
+                        FROM detalle_proformas dp
+                        JOIN productos p ON p.id_producto = dp.id_producto
+                        WHERE dp.id_proforma = %s
+                        ORDER BY dp.id ASC
+                    """, (id_proforma,))
+                    detalles = cursor.fetchall()
+                except Exception:
+                    cursor.execute("""
+                        SELECT dp.id_producto, p.nombre, p.presentacion, dp.cantidad, dp.precio_unitario
+                        FROM detalle_proformas dp
+                        JOIN productos p ON p.id_producto = dp.id_producto
+                        WHERE dp.id_proforma = %s
+                    """, (id_proforma,))
+                    detalles = [tuple(r) + ("Unidad", 1, None) for r in cursor.fetchall()]
+
+            if not detalles:
+                raise ValueError(f"La proforma PF-{id_proforma:08d} no tiene ítems.")
+
+            self.tabla_carrito.rows.clear()
+            self.producto_pos_actual = None
+            self._cargar_empaques_producto_pos(None, actualizar_pagina=False)
+            for id_p, nom, pres, cant, p_unit, etiqueta, unids, mon_det in detalles:
+                etiqueta = str(etiqueta or "Unidad")
+                nombre_emp = etiqueta.split(" (x")[0].strip() or "Unidad"
+                # dp.moneda solo es confiable en proformas nuevas (con total_pen registrado)
+                moneda_f = str(mon_det).upper() if (str(mon_det or "").upper() in ("PEN", "USD") and t_pen_cab is not None) else mon_legacy
+                self.tabla_carrito.rows.append(self._construir_fila_carrito_cotizada(
+                    int(id_p), str(nom or ""), str(pres or ""), etiqueta, nombre_emp,
+                    int(unids or 1), max(1, int(cant or 1)), float(p_unit or 0.0), moneda_f
+                ))
+
+            # Precarga de cliente
+            self.limpiar_campos_cliente()
+            nom_c, dni_c, cel_c, dir_c = (str(x or "").strip() for x in cab[2:6])
+            if nom_c.upper() == "VARIOS":
+                nom_c = ""
+            if dni_c:
+                es_ruc = len(dni_c) == 11
+                self.dropdown_tipo_doc.value = "RUC" if es_ruc else "DNI"
+                self.input_dni.input_filter = ft.InputFilter(
+                    allow=True, regex_string=r"^[0-9]{0,11}$" if es_ruc else r"^[a-zA-Z0-9]{0,15}$", replacement_string=""
+                )
+                self.input_dni.value = dni_c
+            self.input_cliente.value = nom_c
+            self.input_celular.value = cel_c
+            self.input_direccion.value = dir_c or "Tacna"
+
+            self.proforma_vinculada_id = id_proforma
+            self.proforma_vinculada_codigo = f"PF-{id_proforma:08d}"
+            self.txt_banner_proforma.value = (
+                f"Convirtiendo Proforma #{self.proforma_vinculada_codigo} — "
+                "Puedes agregar o eliminar ítems antes de facturar"
+            )
+            self.banner_proforma_activa.visible = True
+
+            self.recalcular_surtidos(actualizar_pagina=False)
+            self.page.update()
+            for campo in (self.input_cliente, self.input_dni, self.input_celular):
+                if not (campo.value or "").strip():
+                    try:
+                        campo.focus()
+                    except Exception:
+                        pass
+                    break
+            faltan = self._faltantes_stock_carrito()
+            self.page.open(ft.SnackBar(
+                ft.Text(
+                    f"Proforma {self.proforma_vinculada_codigo} cargada con {len(detalles)} ítem(s)."
+                    + (" ⚠ Hay productos sin stock suficiente: ajusta antes de vender." if faltan else ""),
+                    color=ft.colors.WHITE, weight=ft.FontWeight.BOLD
+                ),
+                bgcolor="#B45309" if faltan else ft.colors.GREEN_700, duration=4000
+            ))
+            self.page.update()
+            return True
+        except Exception as ex:
+            logger.exception("Error cargando proforma en POS: %s", ex)
+            self.page.open(ft.SnackBar(ft.Text(f"❌ {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED, duration=4000))
+            self.page.update()
+            return False
+
+    def actualizar_carrito_a_precios_actuales(self, e=None):
+        """Reemplaza los precios cotizados por los precios vigentes del catálogo y el TC actual."""
+        tc_act = self._obtener_tc_actual()
+        actualizadas = 0
+        for fila in self.tabla_carrito.rows:
+            meta = fila.data if (hasattr(fila, "data") and isinstance(fila.data, dict)) else None
+            if meta is None or not meta.get("precio_cotizado_fijo"):
+                continue
+            meta["precio_cotizado_fijo"] = False
+            meta["subtotal_editado_manual"] = False
+            id_p = int(meta.get("id_producto") or int(fila.cells[0].content.content.value))
+            prod = DataManager.obtener_producto_por_id(id_p)
+            actualizadas += 1
+            if not prod:
+                continue
+            nom_emp = str(meta.get("nombre_empaque") or "Unidad")
+            moneda = str(meta.get("moneda_origen") or "PEN")
+            if nom_emp == "Unidad" and int(meta.get("unidades_contenidas", 1)) == 1:
+                continue  # recalcular_surtidos() aplica precio vigente/surtido/TC
+            if nom_emp.startswith("Mix"):
+                u_c = max(1, int(prod.get("unidades_por_caja", 1) or 1))
+                b_pen = round(float(prod.get("precio_caja_s", 0.0) or 0.0) / u_c, 2) if u_c > 1 else float(prod["precio_uni_pen"])
+                b_usd = round(float(prod.get("precio_caja_d", 0.0) or 0.0) / u_c, 2) if u_c > 1 else float(prod["precio_uni_usd"])
+            else:
+                info = self._resolver_empaque_seleccionado(prod, nom_emp)
+                b_pen, b_usd = float(info.get("precio_pen", 0.0) or 0.0), float(info.get("precio_usd", 0.0) or 0.0)
+            p_final, conv, p_base_usd = self._evaluar_precio_con_tc(b_pen, b_usd, moneda)
+            meta["convertido_por_tc"] = conv
+            meta["precio_base_usd"] = p_base_usd
+            meta["tc_aplicado"] = round(tc_act, 3) if conv else None
+            try:
+                cant = int(fila.cells[4].content.value)
+            except Exception:
+                cant = 1
+            fila.cells[5].content.value = f"{p_final:.2f}"
+            fila.cells[5].content.tooltip = f"Precio vigente{' (TC ' + format(tc_act, '.3f') + ')' if conv else ''}"
+            fila.cells[6].content.value = f"{round(p_final * cant, 2):.2f}" if moneda == "PEN" else "0.00"
+            fila.cells[7].content.value = f"{round(p_final * cant, 2):.2f}" if moneda == "USD" else "0.00"
+        self.recalcular_surtidos(actualizar_pagina=False)
+        self.page.open(ft.SnackBar(
+            ft.Text(f"Precios actualizados en {actualizadas} ítem(s) según catálogo y TC {tc_act:.3f}.", color=ft.colors.WHITE),
+            bgcolor=ft.colors.BLUE_700
+        ))
+        self.page.update()
+
+    def _limpiar_vinculacion_proforma(self):
+        self.proforma_vinculada_id = None
+        self.proforma_vinculada_codigo = ""
+        if hasattr(self, "banner_proforma_activa"):
+            self.banner_proforma_activa.visible = False
+        for fila in self.tabla_carrito.rows:
+            if hasattr(fila, "data") and isinstance(fila.data, dict):
+                fila.data.pop("precio_cotizado_fijo", None)
+
+    def cancelar_vinculacion_proforma(self, e=None):
+        """Desvincula la proforma: el carrito se conserva como una venta normal (la proforma sigue Activa)."""
+        cod = self.proforma_vinculada_codigo
+        for fila in self.tabla_carrito.rows:
+            if hasattr(fila, "data") and isinstance(fila.data, dict) and fila.data.get("precio_cotizado_fijo"):
+                fila.data["subtotal_editado_manual"] = True  # conserva el precio cotizado visible
+        self._limpiar_vinculacion_proforma()
+        self.actualizar_totales(actualizar_pagina=False)
+        self.page.open(ft.SnackBar(
+            ft.Text(f"Proforma {cod} desvinculada. Seguirá Activa en Reportes.", color=ft.colors.WHITE),
+            bgcolor="#334155"
+        ))
+        self.page.update()
 
     def confirmar_y_guardar_venta(self, e):
         e.control.disabled = True
@@ -3281,10 +3946,15 @@ class PosView(ft.Container):
             ta = self._leer_float_input(self.input_pago_tarjeta)
             dl = self._leer_float_input(self.input_pago_dolares)
             condicion = self.condicion_cobro_estado
+            es_contado = str(condicion or "").strip().lower() == "contado"
+            if not es_contado:
+                nom_cred = (self.input_cliente.value or "").strip()
+                if not nom_cred or nom_cred.upper() == "VARIOS":
+                    raise ValueError("⛔ Para ventas al Crédito debe indicar el nombre del cliente.")
 
             # 2. Validaciones estrictas de pago (Contado PEN / USD independientes y medios digitales)
             total_pagado = round(ef + yp + tr + ta, 2)
-            if condicion == "Contado":
+            if es_contado:
                 if t_pen > 0 and t_usd == 0:
                     if total_pagado < (t_pen - 0.01):
                         raise ValueError(f"❌ Pago insuficiente en Soles para venta al Contado (Total: S/ {t_pen:.2f}).")
@@ -3298,7 +3968,7 @@ class PosView(ft.Container):
             if (yp + tr + ta) > (t_pen + 0.01) and t_pen > 0:
                 raise ValueError("❌ Medios digitales (Yape, Transferencia, Tarjeta) no pueden exceder el total.")
 
-            vuelto = round(total_pagado - t_pen, 2) if ef > 0 and (total_pagado > t_pen) else 0.0
+            vuelto = round(total_pagado - t_pen, 2) if (es_contado and ef > 0 and (total_pagado > t_pen)) else 0.0
             pagos = {"Efectivo": ef, "Yape": yp, "Transferencia": tr, "Tarjeta": ta, "Dólares": dl}
             activos = [k for k, v in pagos.items() if v > 0]
             metodo_principal = "Crédito" if condicion == "Crédito" else ("Mixto" if len(activos) > 1 else (activos[0] if activos else "Efectivo"))
@@ -3346,6 +4016,44 @@ class PosView(ft.Container):
             costo_total_ticket_usd = 0.0
 
             with obtener_cursor(commit=True) as cursor:
+                caja_abierta_tx = obtener_caja_abierta(cursor=cursor)
+                if not caja_abierta_tx:
+                    self.caja_abierta_actual = None
+                    if hasattr(self, "banner_caja_cerrada"):
+                        self.banner_caja_cerrada.visible = True
+                    if hasattr(self, "btn_cobrar_ticket"):
+                        self.btn_cobrar_ticket.disabled = True
+                        self.btn_cobrar_ticket.style = ft.ButtonStyle(
+                            bgcolor="#94A3B8",
+                            color=ft.colors.WHITE,
+                            shape=ft.RoundedRectangleBorder(radius=10)
+                        )
+                    self.page.close(self.dialogo_cobro)
+                    raise ValueError(
+                        "⛔ CAJA CERRADA: Debe aperturar la caja y definir el Tipo de Cambio antes de realizar ventas."
+                    )
+
+                id_pf_vinculada = self.proforma_vinculada_id
+                if id_pf_vinculada:
+                    cursor.execute(
+                        "SELECT COALESCE(estado, 'Activa') FROM proformas WHERE id = %s FOR UPDATE",
+                        (id_pf_vinculada,)
+                    )
+                    fila_pf = cursor.fetchone()
+                    if not fila_pf:
+                        raise ValueError(f"⛔ La proforma vinculada #{id_pf_vinculada} ya no existe.")
+                    if str(fila_pf[0]) in ("Convertida", "Anulada"):
+                        raise ValueError(
+                            f"⛔ La proforma PF-{int(id_pf_vinculada):08d} ya está {fila_pf[0]}. "
+                            "Cancele la vinculación para vender como venta normal."
+                        )
+
+                faltantes_tx = self._faltantes_stock_bd(cursor, bloquear=True)
+                if faltantes_tx:
+                    raise ValueError(
+                        "⛔ Stock insuficiente, venta rechazada:\n" + self._texto_faltantes(faltantes_tx)
+                    )
+
                 for row in self.tabla_carrito.rows:
                     id_prod = int(row.cells[0].content.content.value)
                     empaque_lbl = row.cells[3].content.value
@@ -3439,6 +4147,11 @@ class PosView(ft.Container):
                     "UPDATE ventas SET codigo_ticket = %s WHERE id_venta = %s",
                     (codigo_ticket, id_venta)
                 )
+                if id_pf_vinculada:
+                    cursor.execute(
+                        "UPDATE proformas SET estado = 'Convertida', id_venta_convertida = %s WHERE id = %s",
+                        (id_venta, id_pf_vinculada)
+                    )
 
                 for id_prod, empaque, cant, p_unit, sub_pen, sub_usd, desc_stock, c_pen, c_usd, tc_item in items:
                     cursor.execute(
@@ -3508,6 +4221,9 @@ class PosView(ft.Container):
 
             # 6. Limpieza de UI
             self.tabla_carrito.rows.clear()
+            self._limpiar_vinculacion_proforma()
+            self.modo_proforma_activo = False
+            self._refrescar_estilo_modo_proforma()
             self.producto_pos_actual = None
             self._cargar_empaques_producto_pos(None, actualizar_pagina=False)
             self.limpiar_campos_cliente()
@@ -3551,7 +4267,7 @@ class PosView(ft.Container):
                 bgcolor=ft.colors.RED, duration=4000
             ))
         finally:
-            e.control.disabled = False
+            e.control.disabled = (self.caja_abierta_actual is None)
             e.control.text = "Confirmar Venta"
             self.page.update()
 
@@ -3592,6 +4308,7 @@ class PosView(ft.Container):
 
             f_emision, h_emision, vendedor, c_nombre, c_dni, c_dir, t_pen, t_usd, m_pago, m_efec, m_yape, m_transf, m_tarj, vuelto, *resto = cabecera
             cond_pago = resto[0] if resto and resto[0] else "Contado"
+            es_contado_ticket = str(cond_pago or "").strip().lower() == "contado"
             c_celular = resto[1] if len(resto) > 1 and resto[1] else ""
             f_venc_bd = resto[2] if len(resto) > 2 else None
             gar_bd = float(resto[3] or 0.0) if len(resto) > 3 else 0.0
@@ -3652,7 +4369,7 @@ class PosView(ft.Container):
                 if m_tarj > 0:
                     elementos_finales.append(ft.Row([ft.Text("Tarjeta:", size=11), ft.Text(f"S/ {m_tarj:.2f}", size=11)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN))
 
-                if vuelto > 0:
+                if es_contado_ticket and float(vuelto or 0.0) > 0:
                     elementos_finales.append(ft.Row([ft.Text("Vuelto:", size=12, weight=ft.FontWeight.BOLD), ft.Text(f"S/ {vuelto:.2f}", size=12, weight=ft.FontWeight.BOLD, color=ft.colors.RED)], alignment=ft.MainAxisAlignment.SPACE_BETWEEN))
             if t_usd > 0:
                 leyenda_usd = f"Son: {monto_a_letras_moneda(t_usd, 'USD')}"

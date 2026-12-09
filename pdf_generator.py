@@ -167,6 +167,69 @@ def _dibujar_bloque_tipo_cambio_pdf(pdf: FPDF, tipo_cambio, fecha_doc_str: str =
     pdf.set_font("PrimaSans", 'I', 6.8)
     pdf.cell(w_util, 3.8, txt=texto_tc, ln=True, align='C')
 
+
+def _dibujar_bloque_totales_2col(
+    pdf: FPDF,
+    filas: list[tuple[str, str]],
+    x_izquierda: float | None = None,
+    x_derecha: float | None = None,
+    tam_fuente: float = 7.0,
+    alto_fila: float = 4.5,
+):
+    """
+    Dibuja un bloque resumen de 2 columnas alineado con el borde derecho de la tabla de ítems
+    y respetando estrictamente el margen imprimible del documento (pdf.w - pdf.r_margin):
+    - Columna izquierda (etiqueta con ':'): align='R' para alinear todos los ':' en la misma vertical.
+    - Separación exacta de 1 espacio (pdf.get_string_width(" ")) después de ':'.
+    - Columna derecha (valor formateado): align='L' alineando símbolo monetario/valor a la izquierda.
+    """
+    if not filas:
+        return
+
+    filas_limpias: list[tuple[str, str]] = []
+    for etq_raw, val_raw in filas:
+        etq_txt = str(etq_raw or "").strip().rstrip(":")
+        if not etq_txt:
+            continue
+        filas_limpias.append((f"{etq_txt}:", str(val_raw if val_raw is not None else "").strip()))
+
+    if not filas_limpias:
+        return
+
+    pdf.set_font("PrimaSans", "B", tam_fuente)
+    x_izq = float(x_izquierda) if x_izquierda is not None else float(pdf.l_margin)
+    x_der_imprimible = float(pdf.w) - float(pdf.r_margin)
+    x_borde_der = min(float(x_derecha), x_der_imprimible) if x_derecha is not None else x_der_imprimible
+    ancho_util = max(10.0, x_borde_der - x_izq)
+
+    w_espacio = pdf.get_string_width(" ")
+    w_etq_max = max(pdf.get_string_width(etq) for etq, _ in filas_limpias)
+    w_val_max = max(pdf.get_string_width(val) for _, val in filas_limpias)
+
+    w_bloque = w_etq_max + w_espacio + w_val_max
+    if w_bloque <= ancho_util:
+        w_col_etq = w_etq_max
+        w_col_val = w_val_max
+        x_inicio_bloque = x_borde_der - w_bloque
+    else:
+        x_inicio_bloque = x_izq
+        w_disponible = max(2.0, ancho_util - w_espacio)
+        w_col_etq = min(w_etq_max, w_disponible * 0.55)
+        w_col_val = max(1.0, w_disponible - w_col_etq)
+
+    c_margin_prev = pdf.c_margin
+    pdf.c_margin = 0
+    try:
+        for etq, val in filas_limpias:
+            y_fila = pdf.get_y()
+            pdf.set_xy(x_inicio_bloque, y_fila)
+            pdf.cell(w_col_etq, alto_fila, txt=etq, border=0, ln=0, align="R")
+            pdf.set_xy(x_inicio_bloque + w_col_etq + w_espacio, y_fila)
+            pdf.cell(w_col_val, alto_fila, txt=val, border=0, ln=0, align="L")
+            pdf.set_xy(x_izq, y_fila + alto_fila)
+    finally:
+        pdf.c_margin = c_margin_prev
+
 def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None, abono_inicial_pen=0.0, abono_inicial_usd=0.0, fecha_vencimiento=None, garantia_monto=0.0, garantia_moneda="PEN"):
     page.open(ft.SnackBar(ft.Text(f"⏳ Generando PDF de {codigo_ticket}...", color=ft.colors.BLACK, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.YELLOW))
 
@@ -265,6 +328,7 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
         f_emision, h_emision, vendedor, c_nombre, c_dni, c_dir, t_pen, t_usd, m_pago, m_efec, m_yape, m_transf, m_tarj, vuelto, *resto = cabecera
         cond_pago = resto[0] if resto and resto[0] else "Contado"
         c_celular = resto[1] if len(resto) > 1 and resto[1] else ""
+        es_contado = str(cond_pago or "").strip().lower() == "contado"
 
         # Cálculo dinámico del alto del ticket
         alto_base = 155  # Altura fija estimada (cabecera, datos cliente, totales, pagos, TC y pie)
@@ -384,69 +448,55 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
 
         pdf.ln(2)
         
-        # Totales alineados al margen de la tabla y reducidos a 7pt
-        pdf.set_font("PrimaSans", 'B', 7)
-        if t_pen > 0:
-            pdf.set_x(margen_izquierdo_tabla)
-            pdf.cell(41, 4.5, txt="", align='L')
-            pdf.cell(23, 4.5, txt="Total a pagar: S/", align='R')
-            pdf.cell(12, 4.5, txt=f"{t_pen:.2f}", ln=True, align='R')
-        if t_usd > 0:
-            pdf.set_x(margen_izquierdo_tabla)
-            pdf.cell(41, 4.5, txt="", align='L')
-            pdf.cell(23, 4.5, txt="Total a pagar: $", align='R')
-            pdf.cell(12, 4.5, txt=f"{t_usd:.2f}", ln=True, align='R')
+        # Bloque resumen de totales en 2 columnas alineado al margen derecho de la tabla (7pt)
+        filas_totales: list[tuple[str, str]] = []
+        t_pen_val = float(t_pen or 0.0)
+        t_usd_val = float(t_usd or 0.0)
+        if t_pen_val > 0:
+            filas_totales.append(("Total a pagar:", f"S/ {t_pen_val:.2f}"))
+        if t_usd_val > 0:
+            filas_totales.append(("Total a pagar:", f"$ {t_usd_val:.2f}"))
 
-        if str(cond_pago).strip().lower() in ("crédito", "credito"):
+        if not es_contado:
             ab_usd = float(abono_inicial_usd or 0.0)
             ab_pen = float(abono_inicial_pen or 0.0)
             tc_calc = float(tipo_cambio) if (tipo_cambio is not None and float(tipo_cambio) > 0) else 3.75
-            if float(t_pen or 0.0) > 0 and float(t_usd or 0.0) <= 0:
+            if t_pen_val > 0 and t_usd_val <= 0:
                 ab_total_pen = ab_pen + (round(ab_usd * tc_calc, 2) if ab_usd > 0 else 0.0)
                 if ab_total_pen <= 0 and abonado_bd > 0:
                     ab_total_pen = abonado_bd
-                saldo_pen = max(0.0, float(t_pen) - ab_total_pen)
-                pdf.set_font("PrimaSans", 'B', 7)
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(41, 4.5, txt="", align='L')
-                pdf.cell(23, 4.5, txt="Saldo: S/", align='R')
-                pdf.cell(12, 4.5, txt=f"{saldo_pen:.2f}", ln=True, align='R')
-            elif float(t_usd or 0.0) > 0 and float(t_pen or 0.0) <= 0:
+                saldo_pen = max(0.0, t_pen_val - ab_total_pen)
+                filas_totales.append(("Saldo:", f"S/ {saldo_pen:.2f}"))
+            elif t_usd_val > 0 and t_pen_val <= 0:
                 ab_total_usd = ab_usd + (round(ab_pen / tc_calc, 2) if ab_pen > 0 else 0.0)
                 if ab_total_usd <= 0 and abonado_bd > 0:
                     ab_total_usd = abonado_bd
-                saldo_usd = max(0.0, float(t_usd) - ab_total_usd)
-                pdf.set_font("PrimaSans", 'B', 7)
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(41, 4.5, txt="", align='L')
-                pdf.cell(23, 4.5, txt="Saldo: $", align='R')
-                pdf.cell(12, 4.5, txt=f"{saldo_usd:.2f}", ln=True, align='R')
+                saldo_usd = max(0.0, t_usd_val - ab_total_usd)
+                filas_totales.append(("Saldo:", f"$ {saldo_usd:.2f}"))
             else:
-                saldo_pen = max(0.0, float(t_pen or 0.0) - ab_pen)
-                saldo_usd = max(0.0, float(t_usd or 0.0) - ab_usd)
-                pdf.set_font("PrimaSans", 'B', 7)
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(41, 4.5, txt="", align='L')
-                pdf.cell(23, 4.5, txt="Saldo: S/", align='R')
-                pdf.cell(12, 4.5, txt=f"{saldo_pen:.2f}", ln=True, align='R')
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(41, 4.5, txt="", align='L')
-                pdf.cell(23, 4.5, txt="Saldo: $", align='R')
-                pdf.cell(12, 4.5, txt=f"{saldo_usd:.2f}", ln=True, align='R')
+                saldo_pen = max(0.0, t_pen_val - ab_pen)
+                saldo_usd = max(0.0, t_usd_val - ab_usd)
+                filas_totales.append(("Saldo:", f"S/ {saldo_pen:.2f}"))
+                filas_totales.append(("Saldo:", f"$ {saldo_usd:.2f}"))
 
             gar_m = float(garantia_monto or 0.0)
             if gar_m > 0:
                 simb_gar = "$" if str(garantia_moneda or "PEN").strip().upper() == "USD" else "S/"
-                pdf.set_font("PrimaSans", 'B', 7)
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(41, 4.5, txt="", align='L')
-                pdf.cell(23, 4.5, txt=f"Garantía: {simb_gar}", align='R')
-                pdf.cell(12, 4.5, txt=f"{gar_m:.2f}", ln=True, align='R')
+                filas_totales.append(("Garantía:", f"{simb_gar} {gar_m:.2f}"))
             if fecha_vencimiento:
                 f_pago_str = _formatear_fecha_dmy(fecha_vencimiento)
-                pdf.set_font("PrimaSans", 'B', 7)
-                pdf.set_x(margen_izquierdo_tabla)
-                pdf.cell(76, 4.5, txt=f"Fecha de Pago: {f_pago_str}", ln=True, align='R')
+                if f_pago_str:
+                    filas_totales.append(("Fecha de Pago:", f_pago_str))
+
+        x_borde_der_tabla = margen_izquierdo_tabla + 76.0
+        _dibujar_bloque_totales_2col(
+            pdf,
+            filas_totales,
+            x_izquierda=margen_izquierdo_tabla,
+            x_derecha=x_borde_der_tabla,
+            tam_fuente=7.0,
+            alto_fila=4.5,
+        )
             
         pdf.ln(2)
         
@@ -494,11 +544,12 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
             pdf.set_x(margen_izquierdo_tabla)
             pdf.cell(70, 3.8, txt=f"• Dólares - $ {t_usd:.2f}", ln=True, align='L')
 
-        pdf.set_x(margen_izquierdo_tabla)
-        pdf.set_font("PrimaSans", 'B', 7)
-        pdf.write(4, "Vuelto: ")
-        pdf.set_font("PrimaSans", size=7)
-        pdf.write(4, f"S/ {vuelto:.2f}\n")
+        if es_contado:
+            pdf.set_x(margen_izquierdo_tabla)
+            pdf.set_font("PrimaSans", 'B', 7)
+            pdf.write(4, "Vuelto: ")
+            pdf.set_font("PrimaSans", size=7)
+            pdf.write(4, f"S/ {float(vuelto or 0.0):.2f}\n")
 
         pdf.set_x(margen_izquierdo_tabla)
         pdf.set_font("PrimaSans", 'B', 7)
@@ -842,18 +893,32 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
         c_msg_emp = conf_empresa["mensaje"]
 
         with obtener_cursor() as cursor:
-            cursor.execute("""
-                SELECT pr.id, pr.fecha_emision, pr.dias_vigencia, pr.total, pr.estado,
-                       COALESCE(c.tipo_documento, 'DNI'),
-                       COALESCE(NULLIF(c.numero_documento, ''), c.dni),
-                       COALESCE(NULLIF(c.nombre_razon_social, ''), c.nombre),
-                       COALESCE(c.celular, ''),
-                       COALESCE(c.direccion, 'Tacna')
-                FROM proformas pr
-                LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
-                WHERE pr.id = %s
-            """, (id_proforma,))
-            cabecera = cursor.fetchone()
+            try:
+                cursor.execute("""
+                    SELECT pr.id, pr.fecha_emision, pr.dias_vigencia, pr.total, pr.estado,
+                           COALESCE(c.tipo_documento, CASE WHEN LENGTH(TRIM(COALESCE(pr.cliente_dni, ''))) = 11 THEN 'RUC' ELSE 'DNI' END),
+                           COALESCE(NULLIF(TRIM(pr.cliente_dni), ''), NULLIF(c.numero_documento, ''), c.dni),
+                           COALESCE(NULLIF(TRIM(pr.cliente_nombre), ''), NULLIF(c.nombre_razon_social, ''), c.nombre),
+                           COALESCE(NULLIF(TRIM(pr.cliente_celular), ''), c.celular, ''),
+                           COALESCE(NULLIF(TRIM(pr.cliente_direccion), ''), c.direccion, 'Tacna')
+                    FROM proformas pr
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    WHERE pr.id = %s
+                """, (id_proforma,))
+                cabecera = cursor.fetchone()
+            except Exception:
+                cursor.execute("""
+                    SELECT pr.id, pr.fecha_emision, pr.dias_vigencia, pr.total, pr.estado,
+                           COALESCE(c.tipo_documento, 'DNI'),
+                           COALESCE(NULLIF(c.numero_documento, ''), c.dni),
+                           COALESCE(NULLIF(c.nombre_razon_social, ''), c.nombre),
+                           COALESCE(c.celular, ''),
+                           COALESCE(c.direccion, 'Tacna')
+                    FROM proformas pr
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    WHERE pr.id = %s
+                """, (id_proforma,))
+                cabecera = cursor.fetchone()
 
             if tipo_cambio is None:
                 try:
@@ -864,14 +929,28 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
                 except Exception:
                     pass
 
-            cursor.execute("""
-                SELECT p.nombre, dp.cantidad, dp.precio_unitario, dp.subtotal, p.presentacion,
-                       COALESCE(p.precio_uni_pen, 0), COALESCE(p.precio_uni_usd, 0)
-                FROM detalle_proformas dp
-                JOIN productos p ON dp.id_producto = p.id_producto
-                WHERE dp.id_proforma = %s
-            """, (id_proforma,))
-            detalles_db = cursor.fetchall()
+            tiene_cols_ext_dp = False
+            try:
+                cursor.execute("""
+                    SELECT p.nombre, dp.cantidad, dp.precio_unitario, dp.subtotal, p.presentacion,
+                           COALESCE(p.precio_uni_pen, 0), COALESCE(p.precio_uni_usd, 0),
+                           COALESCE(NULLIF(TRIM(dp.tipo_empaque), ''), 'Unidad'),
+                           dp.subtotal_pen, dp.subtotal_usd
+                    FROM detalle_proformas dp
+                    JOIN productos p ON dp.id_producto = p.id_producto
+                    WHERE dp.id_proforma = %s
+                """, (id_proforma,))
+                detalles_db = cursor.fetchall()
+                tiene_cols_ext_dp = True
+            except Exception:
+                cursor.execute("""
+                    SELECT p.nombre, dp.cantidad, dp.precio_unitario, dp.subtotal, p.presentacion,
+                           COALESCE(p.precio_uni_pen, 0), COALESCE(p.precio_uni_usd, 0)
+                    FROM detalle_proformas dp
+                    JOIN productos p ON dp.id_producto = p.id_producto
+                    WHERE dp.id_proforma = %s
+                """, (id_proforma,))
+                detalles_db = cursor.fetchall()
 
         if not cabecera:
             raise ValueError(f"No se encontró la proforma con ID {id_proforma}.")
@@ -898,13 +977,20 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
                 detalles.append([nom_it, cant_it, emp_it, float(pu_it or 0.0), sp, su])
         else:
             for det in detalles_db:
-                nom_prod, cant_prod, pu_prod, sub_prod, pres_prod, p_u_pen, p_u_usd = det
+                if tiene_cols_ext_dp and len(det) >= 10:
+                    nom_prod, cant_prod, pu_prod, sub_prod, pres_prod, p_u_pen, p_u_usd, emp_db, sp_db, su_db = det
+                else:
+                    nom_prod, cant_prod, pu_prod, sub_prod, pres_prod, p_u_pen, p_u_usd = det[:7]
+                    emp_db, sp_db, su_db = "UNI", None, None
                 cant_int = int(cant_prod or 1)
                 pu_fl = float(pu_prod or 0.0)
                 sub_fl = float(sub_prod or 0.0)
                 p_pen_cat = float(p_u_pen or 0.0)
                 p_usd_cat = float(p_u_usd or 0.0)
-                if p_pen_cat > 0 and p_usd_cat > 0:
+                if sp_db is not None or su_db is not None:
+                    sp = round(float(sp_db or 0.0), 2)
+                    su = round(float(su_db or 0.0), 2)
+                elif p_pen_cat > 0 and p_usd_cat > 0:
                     sp = round(p_pen_cat * cant_int, 2) if abs(pu_fl - p_usd_cat) < 0.01 else round(sub_fl, 2)
                     su = round(sub_fl, 2) if abs(pu_fl - p_usd_cat) < 0.01 else round(p_usd_cat * cant_int, 2)
                 elif p_usd_cat > 0 and p_pen_cat <= 0 and abs(pu_fl - p_usd_cat) < 0.01:
@@ -915,7 +1001,7 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
                     su = 0.0
                 t_pen += sp
                 t_usd += su
-                detalles.append([nom_prod, cant_int, "UNI", pu_fl, sp, su])
+                detalles.append([nom_prod, cant_int, str(emp_db or "UNI"), pu_fl, sp, su])
 
         t_pen = round(t_pen, 2)
         t_usd = round(t_usd, 2)
@@ -1032,17 +1118,20 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
         pdf.ln(2)
 
         # 5. Totales e importe en letras (Soles y Dólares cuando corresponda)
-        pdf.set_font("PrimaSans", 'B', 7)
+        filas_totales_pf: list[tuple[str, str]] = []
         if t_pen > 0:
-            pdf.set_x(margen_izquierdo_tabla)
-            pdf.cell(41, 4.5, txt="", align='L')
-            pdf.cell(23, 4.5, txt="Total a pagar: S/", align='R')
-            pdf.cell(12, 4.5, txt=f"{t_pen:.2f}", ln=True, align='R')
+            filas_totales_pf.append(("Total a pagar:", f"S/ {t_pen:.2f}"))
         if t_usd > 0:
-            pdf.set_x(margen_izquierdo_tabla)
-            pdf.cell(41, 4.5, txt="", align='L')
-            pdf.cell(23, 4.5, txt="Total a pagar: $", align='R')
-            pdf.cell(12, 4.5, txt=f"{t_usd:.2f}", ln=True, align='R')
+            filas_totales_pf.append(("Total a pagar:", f"$ {t_usd:.2f}"))
+        x_borde_der_tabla_pf = margen_izquierdo_tabla + 76.0
+        _dibujar_bloque_totales_2col(
+            pdf,
+            filas_totales_pf,
+            x_izquierda=margen_izquierdo_tabla,
+            x_derecha=x_borde_der_tabla_pf,
+            tam_fuente=7.0,
+            alto_fila=4.5,
+        )
 
         pdf.ln(2)
 
@@ -1237,10 +1326,15 @@ def generar_ticket_proforma_compra(page: ft.Page, items: list, moneda: str = "PE
 
         pdf.ln(3)
 
-        # 4. Cierre: Cotización Aproximada y Monto en Letras (Lado Derecho Inferior)
-        pdf.set_x(5)
-        pdf.set_font("PrimaSans", 'B', 8.5)
-        pdf.cell(70, 4.8, txt=f"Cotización aproximada: {simb} {total_general:,.2f}", ln=True, align='R')
+        # 4. Cierre: Cotización Aproximada y Monto en Letras (Lado Derecho Inferior, alineado al borde de la tabla 5..75)
+        _dibujar_bloque_totales_2col(
+            pdf,
+            [("Cotización aproximada:", f"{simb} {total_general:,.2f}")],
+            x_izquierda=5.0,
+            x_derecha=75.0,
+            tam_fuente=8.5,
+            alto_fila=4.8,
+        )
 
         pdf.ln(1)
         pdf.set_font("PrimaSans", 'B', 6.8)

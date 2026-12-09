@@ -18,6 +18,7 @@ class ComprasView(ft.Container):
         # Estado en memoria (Buscador manual sin Dropdown de productos + Lista de compra)
         self.producto_seleccionado = None  # dict: {"id": int, "nombre": str, "pres": str, "stock": int}
         self.items_borrador = []           # Lista de ítems acumulados para compra o borrador/proforma
+        self.ref_ultima_compra = None      # Último costo registrado en lotes_ingreso o catálogo productos
 
         self.opciones_cat_default = [
             "WHISKY", "WHISKEY", "RON", "HIELO", "CIGARRO", "GOLOSINA", "PISCO",
@@ -193,6 +194,97 @@ class ComprasView(ft.Container):
             padding=5,
             visible=False,
             height=150
+        )
+
+        # ── 2B. Indicador de Última Compra Referencial + Calculadora / Conversor PEN ↔ USD en Vivo ──
+        self.icono_ref_compra = ft.Icon(ft.icons.HISTORY_ROUNDED, size=18, color="#64748B")
+        self.lbl_ref_ultima_compra = ft.Text(
+            "Selecciona un producto para consultar su última compra referencial.",
+            size=12,
+            weight=ft.FontWeight.W_600,
+            color="#475569",
+            expand=True
+        )
+
+        self.in_calc_costo_base = ft.TextField(
+            label="Costo Unit. Ref. / Calc.",
+            hint_text="0.00",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            text_align=ft.TextAlign.RIGHT,
+            on_change=self.actualizar_conversor_compra_en_vivo,
+            col={"sm": 6, "md": 2, "lg": 2},
+            **self.estilo_input
+        )
+        self.dd_calc_moneda_base = ft.Dropdown(
+            label="Moneda Origen",
+            options=[
+                ft.dropdown.Option(key="USD", text="Dólares ($)"),
+                ft.dropdown.Option(key="PEN", text="Soles (S/)")
+            ],
+            value="USD",
+            on_change=self.actualizar_conversor_compra_en_vivo,
+            col={"sm": 6, "md": 2, "lg": 2},
+            **self.estilo_input
+        )
+        self.dd_calc_moneda_destino = ft.Dropdown(
+            label="Visualizar / Convertir a",
+            options=[
+                ft.dropdown.Option(key="PEN", text="Soles (S/)"),
+                ft.dropdown.Option(key="USD", text="Dólares ($)")
+            ],
+            value="USD",
+            on_change=self.actualizar_conversor_compra_en_vivo,
+            col={"sm": 12, "md": 2, "lg": 2},
+            **self.estilo_input
+        )
+        self.lbl_calc_conversion = ft.Text(
+            "En Dólares: $ 0.00  •  Equiv. ref.: S/ 0.00",
+            size=12,
+            weight=ft.FontWeight.BOLD,
+            color="#1E3A8A"
+        )
+        self.badge_calc_conversion = ft.Container(
+            content=self.lbl_calc_conversion,
+            padding=ft.padding.symmetric(horizontal=10, vertical=8),
+            bgcolor="#EFF6FF",
+            border=ft.border.all(1, "#BFDBFE"),
+            border_radius=8,
+            height=42,
+            alignment=ft.alignment.center_left,
+            col={"sm": 12, "md": 4, "lg": 4}
+        )
+        self.btn_aplicar_calc_compra = ft.ElevatedButton(
+            "Aplicar Costo Unit.",
+            icon=ft.icons.CHECK_CIRCLE_OUTLINE,
+            style=ft.ButtonStyle(
+                bgcolor="#0D9488",
+                color=ft.colors.WHITE,
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            height=42,
+            tooltip="Aplicar el costo unitario calculado al formulario del ítem",
+            col={"sm": 12, "md": 2, "lg": 2},
+            on_click=self.aplicar_costo_conversor_a_item
+        )
+
+        self.panel_referencia_y_conversor = ft.Container(
+            padding=ft.padding.symmetric(horizontal=12, vertical=10),
+            bgcolor="#F8FAFC",
+            border_radius=10,
+            border=ft.border.all(1, "#CBD5E1"),
+            content=ft.Column([
+                ft.Row([
+                    self.icono_ref_compra,
+                    self.lbl_ref_ultima_compra
+                ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.ResponsiveRow([
+                    self.in_calc_costo_base,
+                    self.dd_calc_moneda_base,
+                    self.dd_calc_moneda_destino,
+                    self.badge_calc_conversion,
+                    self.btn_aplicar_calc_compra
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            ], spacing=8, tight=True)
         )
 
         # ── 3. Selector de Modalidad (Por Empaque vs Por Unidad) y Campos Matemáticos ──
@@ -513,6 +605,7 @@ class ComprasView(ft.Container):
                     self.badge_producto_sel
                 ]),
                 self.lista_resultados_prod,
+                self.panel_referencia_y_conversor,
                 ft.ResponsiveRow([
                     self.dd_modalidad_ingreso,
                     self.input_cant_cajas,
@@ -1420,6 +1513,8 @@ class ComprasView(ft.Container):
         tc_val = DataManager.programar_guardado_tc(self.input_tc_compra.value)
         if tc_val is not None:
             self.in_np_tc.value = DataManager.formatear_tc(tc_val)
+        self._actualizar_indicador_referencia_compra()
+        self.actualizar_conversor_compra_en_vivo(actualizar_pagina=False)
         self.calcular_costeo_tiempo_real()
 
     def al_cambiar_tc_modal_np_memoria(self, e=None):
@@ -1436,6 +1531,8 @@ class ComprasView(ft.Container):
         tc_str = DataManager.formatear_tc(tc_final)
         self.input_tc_compra.value = tc_str
         self.in_np_tc.value = tc_str
+        self._actualizar_indicador_referencia_compra()
+        self.actualizar_conversor_compra_en_vivo(actualizar_pagina=False)
         self.calcular_costeo_tiempo_real()
 
     def persistir_tc_modal_np(self, e=None):
@@ -1477,8 +1574,226 @@ class ComprasView(ft.Container):
         self.input_precio_caja.label = f"Costo por Unidad ({simb})" if es_por_unidad else f"Costo por Empaque ({simb})"
         self.input_costo_unitario.label = f"Costo Unitario Exacto ({simb})"
         self.input_total_compra.label = f"Total del Lote ({simb})"
+        if hasattr(self, "dd_calc_moneda_destino"):
+            self.dd_calc_moneda_destino.value = self.radio_moneda.value or "USD"
+            self.actualizar_conversor_compra_en_vivo(actualizar_pagina=False)
         self.renderizar_tabla_borrador()
         self.calcular_costeo_tiempo_real(actualizar_pagina=actualizar_pagina)
+
+    def _obtener_tc_vigente_compra(self) -> float:
+        tc_inp = DataManager.parsear_tc_valido(self.input_tc_compra.value) if hasattr(self, "input_tc_compra") else None
+        if tc_inp is not None and tc_inp > 0.5:
+            return tc_inp
+        tc_mem = float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
+        return tc_mem if tc_mem > 0.5 else 3.75
+
+    def _consultar_referencia_ultima_compra(self, id_producto: int, prod_dict: dict | None = None) -> dict:
+        ref = {
+            "tiene_historial": False,
+            "costo_unitario": 0.0,
+            "precio_caja": 0.0,
+            "unidades_por_caja": 1,
+            "moneda": "PEN",
+            "fecha_str": "",
+            "tiene_costo_catalogo": False,
+        }
+        fila_prod = None
+        try:
+            with obtener_cursor() as cursor:
+                cursor.execute(
+                    """SELECT l.costo_unitario,
+                              l.precio_compra_caja,
+                              l.unidades_por_caja,
+                              COALESCE(NULLIF(TRIM(c.moneda), ''), 'USD') AS moneda_compra,
+                              c.fecha_compra
+                       FROM lotes_ingreso l
+                       LEFT JOIN compras c ON l.id_compra = c.id
+                       WHERE l.id_producto = %s
+                       ORDER BY COALESCE(c.fecha_compra, '1970-01-01 00:00:00') DESC, l.id DESC
+                       LIMIT 1""",
+                    (int(id_producto),)
+                )
+                fila_lote = cursor.fetchone()
+                if fila_lote:
+                    c_uni_db = float(fila_lote[0] or 0.0)
+                    p_caja_db = float(fila_lote[1] or 0.0)
+                    u_caja_db = max(1, int(fila_lote[2] or 1))
+                    mon_raw = str(fila_lote[3] or "USD").strip().upper()
+                    mon_norm = "USD" if mon_raw in ("USD", "$", "DOLARES", "DÓLARES") else "PEN"
+                    if c_uni_db <= 0 and p_caja_db > 0 and u_caja_db > 0:
+                        c_uni_db = p_caja_db / u_caja_db
+                    if c_uni_db > 0:
+                        ref["tiene_historial"] = True
+                        ref["costo_unitario"] = c_uni_db
+                        ref["precio_caja"] = p_caja_db
+                        ref["unidades_por_caja"] = u_caja_db
+                        ref["moneda"] = mon_norm
+                        ref["fecha_str"] = self._formatear_fecha_compra_dmy(fila_lote[4])
+                        return ref
+
+                cursor.execute(
+                    """SELECT COALESCE(costo_uni_pen, 0),
+                              COALESCE(costo_uni_usd, 0),
+                              COALESCE(costo_caja_pen, 0),
+                              COALESCE(costo_caja_usd, 0)
+                       FROM productos
+                       WHERE id_producto = %s""",
+                    (int(id_producto),)
+                )
+                fila_prod = cursor.fetchone()
+        except Exception as ex:
+            print(f"Aviso consultando última compra referencial: {ex}")
+
+        prod_mem = DataManager.obtener_producto_por_id(int(id_producto), {}) or {}
+        unids_ref = max(1, int(prod_mem.get("unidades_por_caja", 1) or 1))
+        if fila_prod:
+            cu_pen = float(fila_prod[0] or 0.0)
+            cu_usd = float(fila_prod[1] or 0.0)
+            cc_pen = float(fila_prod[2] or 0.0)
+            cc_usd = float(fila_prod[3] or 0.0)
+        else:
+            src = prod_dict or prod_mem
+            cu_pen = float(src.get("c_uni_pen", src.get("costo_uni_pen", 0.0)) or 0.0)
+            cu_usd = float(src.get("c_uni_usd", src.get("costo_uni_usd", 0.0)) or 0.0)
+            cc_pen = float(src.get("c_caja_pen", src.get("costo_caja_pen", 0.0)) or 0.0)
+            cc_usd = float(src.get("c_caja_usd", src.get("costo_caja_usd", 0.0)) or 0.0)
+
+        if cu_usd > 0:
+            ref.update({"costo_unitario": cu_usd, "precio_caja": cc_usd, "unidades_por_caja": unids_ref, "moneda": "USD", "tiene_costo_catalogo": True})
+        elif cu_pen > 0:
+            ref.update({"costo_unitario": cu_pen, "precio_caja": cc_pen, "unidades_por_caja": unids_ref, "moneda": "PEN", "tiene_costo_catalogo": True})
+        elif cc_usd > 0:
+            ref.update({"costo_unitario": cc_usd / unids_ref, "precio_caja": cc_usd, "unidades_por_caja": unids_ref, "moneda": "USD", "tiene_costo_catalogo": True})
+        elif cc_pen > 0:
+            ref.update({"costo_unitario": cc_pen / unids_ref, "precio_caja": cc_pen, "unidades_por_caja": unids_ref, "moneda": "PEN", "tiene_costo_catalogo": True})
+        return ref
+
+    def _actualizar_indicador_referencia_compra(self):
+        if not hasattr(self, "lbl_ref_ultima_compra"):
+            return
+        if not self.producto_seleccionado or not self.ref_ultima_compra:
+            self.icono_ref_compra.color = "#64748B"
+            self.lbl_ref_ultima_compra.value = "Selecciona un producto para consultar su última compra referencial."
+            self.lbl_ref_ultima_compra.color = "#475569"
+            return
+
+        ref = self.ref_ultima_compra
+        tc = self._obtener_tc_vigente_compra()
+        c_u = float(ref.get("costo_unitario", 0.0) or 0.0)
+        fmt_cu = f"{c_u:.2f}" if abs(c_u - round(c_u, 2)) < 0.005 else f"{c_u:.4f}"
+
+        if ref.get("tiene_historial"):
+            self.icono_ref_compra.color = "#2563EB"
+            self.lbl_ref_ultima_compra.color = "#1E3A8A"
+            if ref.get("moneda") == "USD":
+                eq_pen = c_u * tc
+                txt = f"Última compra ref.: $ {fmt_cu} (equiv. S/ {eq_pen:.2f}) — {ref.get('fecha_str') or '-'}"
+            else:
+                eq_usd = (c_u / tc) if tc > 0 else 0.0
+                txt = f"Última compra ref.: S/ {fmt_cu} (equiv. $ {eq_usd:.2f}) — {ref.get('fecha_str') or '-'}"
+            u_caja = int(ref.get("unidades_por_caja", 1) or 1)
+            p_caja = float(ref.get("precio_caja", 0.0) or 0.0)
+            if u_caja > 1 and p_caja > 0:
+                simb_r = "$" if ref.get("moneda") == "USD" else "S/"
+                txt += f"  •  Empaque x{u_caja}: {simb_r} {p_caja:.2f}"
+            self.lbl_ref_ultima_compra.value = txt
+        else:
+            self.icono_ref_compra.color = "#D97706"
+            self.lbl_ref_ultima_compra.color = "#92400E"
+            if ref.get("tiene_costo_catalogo") and c_u > 0:
+                if ref.get("moneda") == "USD":
+                    eq_pen = c_u * tc
+                    self.lbl_ref_ultima_compra.value = (
+                        f"Sin compras previas (Costo catálogo: $ {fmt_cu} | equiv. S/ {eq_pen:.2f})"
+                    )
+                else:
+                    eq_usd = (c_u / tc) if tc > 0 else 0.0
+                    self.lbl_ref_ultima_compra.value = (
+                        f"Sin compras previas (Costo catálogo: S/ {fmt_cu} | equiv. $ {eq_usd:.2f})"
+                    )
+            else:
+                self.lbl_ref_ultima_compra.value = "Sin compras previas (Costo catálogo: S/ 0.00)"
+
+    def _calcular_valores_conversor_compra(self) -> tuple[float, float, float, float]:
+        tc = self._obtener_tc_vigente_compra()
+        raw = str(self.in_calc_costo_base.value or "").replace(",", ".").strip()
+        try:
+            monto_base = float(raw) if raw else 0.0
+            if monto_base < 0:
+                monto_base = 0.0
+        except ValueError:
+            monto_base = 0.0
+
+        mon_orig = (self.dd_calc_moneda_base.value or "USD").upper()
+        if mon_orig == "USD":
+            monto_usd = monto_base
+            monto_pen = monto_base * tc
+        else:
+            monto_pen = monto_base
+            monto_usd = (monto_base / tc) if tc > 0 else 0.0
+        return monto_base, monto_pen, monto_usd, tc
+
+    def actualizar_conversor_compra_en_vivo(self, e=None, actualizar_pagina: bool = True):
+        if not hasattr(self, "lbl_calc_conversion"):
+            return
+        monto_base, monto_pen, monto_usd, tc = self._calcular_valores_conversor_compra()
+        mon_vista = (self.dd_calc_moneda_destino.value or "USD").upper()
+
+        if mon_vista == "PEN":
+            if monto_base > 0:
+                self.lbl_calc_conversion.value = f"En Soles: S/ {monto_pen:.2f} (exacto: S/ {monto_pen:.4f} • TC {tc:.3f})"
+            else:
+                self.lbl_calc_conversion.value = f"En Soles: S/ 0.00 (TC {tc:.3f})"
+            self.lbl_calc_conversion.color = "#065F46"
+            self.badge_calc_conversion.bgcolor = "#ECFDF5"
+            self.badge_calc_conversion.border = ft.border.all(1, "#A7F3D0")
+        else:
+            if monto_base > 0:
+                fmt_usd = f"{monto_usd:.2f}" if abs(monto_usd - round(monto_usd, 2)) < 0.005 else f"{monto_usd:.4f}"
+                self.lbl_calc_conversion.value = (
+                    f"En Dólares: $ {fmt_usd}  •  Equiv. ref.: S/ {monto_pen:.2f} (TC {tc:.3f})"
+                )
+            else:
+                self.lbl_calc_conversion.value = f"En Dólares: $ 0.00  •  Equiv. ref.: S/ 0.00 (TC {tc:.3f})"
+            self.lbl_calc_conversion.color = "#1E3A8A"
+            self.badge_calc_conversion.bgcolor = "#EFF6FF"
+            self.badge_calc_conversion.border = ft.border.all(1, "#BFDBFE")
+
+        if actualizar_pagina and self.page:
+            self.page.update()
+
+    def aplicar_costo_conversor_a_item(self, e=None):
+        monto_base, monto_pen, monto_usd, _ = self._calcular_valores_conversor_compra()
+        if monto_base <= 0:
+            self.mostrar_mensaje("⚠️ Ingresa un monto válido mayor a 0 en el conversor.", ft.colors.RED)
+            return
+
+        mon_elegida = (self.dd_calc_moneda_destino.value or "USD").upper()
+        if not self.items_borrador and self.radio_moneda.value != mon_elegida:
+            self.radio_moneda.value = mon_elegida
+            self.cambiar_moneda_compra(actualizar_pagina=False)
+
+        mon_compra_activa = (self.radio_moneda.value or "USD").upper()
+        costo_uni_aplicar = monto_usd if mon_compra_activa == "USD" else monto_pen
+        simb_act = "$" if mon_compra_activa == "USD" else "S/"
+
+        es_por_unidad = (self.dd_modalidad_ingreso.value == "Por Unidad")
+        if es_por_unidad:
+            fmt_val = f"{costo_uni_aplicar:.2f}" if abs(costo_uni_aplicar - round(costo_uni_aplicar, 2)) < 0.0005 else f"{costo_uni_aplicar:.4f}"
+            self.input_precio_caja.value = fmt_val
+        else:
+            unid_str = (self.input_unid_por_caja.value or "").strip()
+            unids_emp = int(unid_str) if (unid_str.isdigit() and int(unid_str) > 0) else 1
+            if not unid_str.isdigit() or int(unid_str) <= 0:
+                self.input_unid_por_caja.value = "1"
+            costo_empaque_aplicar = round(costo_uni_aplicar * unids_emp, 2)
+            self.input_precio_caja.value = f"{costo_empaque_aplicar:.2f}"
+
+        self.calcular_costeo_tiempo_real(actualizar_pagina=False)
+        self.mostrar_mensaje(
+            f"✅ Costo unitario aplicado: {simb_act} {costo_uni_aplicar:.4f} ({simb_act} {costo_uni_aplicar:.2f}).",
+            ft.colors.GREEN_700
+        )
 
     def calcular_costeo_tiempo_real(self, e=None, actualizar_pagina: bool = True):
         try:
@@ -1551,6 +1866,7 @@ class ComprasView(ft.Container):
     def limpiar_busqueda_producto(self, e=None):
         self.input_buscar_producto.value = ""
         self.producto_seleccionado = None
+        self.ref_ultima_compra = None
         self.lista_resultados_prod.controls.clear()
         self.lista_resultados_prod.visible = False
         self.badge_producto_sel.bgcolor = "#F1F5F9"
@@ -1559,6 +1875,7 @@ class ComprasView(ft.Container):
             ft.Icon(ft.icons.INVENTORY_2_OUTLINED, size=18, color="#64748B"),
             ft.Text("Ningún producto seleccionado", size=12, weight=ft.FontWeight.BOLD, color="#64748B")
         ], spacing=8)
+        self._actualizar_indicador_referencia_compra()
         self.calcular_costeo_tiempo_real(actualizar_pagina=False)
         self.page.update()
 
@@ -1651,6 +1968,17 @@ class ComprasView(ft.Container):
                 size=12, weight=ft.FontWeight.BOLD, color="#065F46"
             )
         ], spacing=8)
+
+        self.ref_ultima_compra = self._consultar_referencia_ultima_compra(prod_dict["id"], prod_dict)
+        self._actualizar_indicador_referencia_compra()
+        c_ref_u = float(self.ref_ultima_compra.get("costo_unitario", 0.0) or 0.0)
+        if c_ref_u > 0:
+            self.dd_calc_moneda_base.value = self.ref_ultima_compra.get("moneda") or "USD"
+            self.in_calc_costo_base.value = f"{c_ref_u:.2f}" if abs(c_ref_u - round(c_ref_u, 2)) < 0.0005 else f"{c_ref_u:.4f}"
+        else:
+            self.in_calc_costo_base.value = ""
+        self.dd_calc_moneda_destino.value = self.radio_moneda.value or "USD"
+        self.actualizar_conversor_compra_en_vivo(actualizar_pagina=False)
 
         if not self.input_precio_caja.value:
             es_usd = (self.radio_moneda.value == "USD")

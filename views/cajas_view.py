@@ -1,15 +1,18 @@
 import flet as ft
 import datetime
-from database import obtener_cursor
+from database import obtener_cursor, obtener_caja_abierta
 from pdf_generator import exportar_recibo_abono_pdf, exportar_cierre_turno_pdf
 from time_service import ahora_local, fecha_local, hora_local
 from .pos_view import DataManager
 
 class CajasView(ft.Container):
-    def __init__(self, page: ft.Page, fn_solicitar_password=None):
+    def __init__(self, page: ft.Page, fn_solicitar_password=None, fn_al_cambiar_estado_caja=None, fn_volver_pos=None):
         super().__init__()
         self.page = page
         self.fn_solicitar_password = fn_solicitar_password
+        self.fn_al_cambiar_estado_caja = fn_al_cambiar_estado_caja
+        self.fn_volver_pos = fn_volver_pos
+        self.caja_abierta_actual = None
         self.visible = False
 
         # Estilo de tarjeta principal
@@ -349,6 +352,42 @@ class CajasView(ft.Container):
             visible=False
         )
 
+        # --- BANNER DE ESTADO DE TURNO DE CAJA (ABIERTO / CERRADO) ---
+        self.icono_estado_turno = ft.Icon(ft.icons.LOCK_OUTLINE_ROUNDED, color="#DC2626", size=26)
+        self.lbl_estado_turno_titulo = ft.Text(
+            "CAJA CERRADA — Sin turno activo",
+            size=14,
+            weight=ft.FontWeight.BOLD,
+            color="#991B1B"
+        )
+        self.lbl_estado_turno_detalle = ft.Text(
+            "Debe aperturar la caja e ingresar el Tipo de Cambio del día para habilitar las ventas.",
+            size=12,
+            color="#7F1D1D"
+        )
+        self.btn_accion_turno_banner = ft.ElevatedButton(
+            "Aperturar Caja",
+            icon=ft.icons.LOCK_OPEN_ROUNDED,
+            bgcolor="#059669",
+            color=ft.colors.WHITE,
+            height=40,
+            on_click=self.abrir_dialogo_apertura
+        )
+        self.panel_estado_turno_caja = ft.Container(
+            padding=ft.padding.symmetric(horizontal=16, vertical=12),
+            bgcolor="#FEF2F2",
+            border=ft.border.all(1.5, "#DC2626"),
+            border_radius=10,
+            content=ft.Row([
+                self.icono_estado_turno,
+                ft.Column([
+                    self.lbl_estado_turno_titulo,
+                    self.lbl_estado_turno_detalle
+                ], spacing=2, expand=True, tight=True),
+                self.btn_accion_turno_banner
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+        )
+
         # --- NAVEGACIÓN POR PESTAÑAS ---
         self.tabs_cajas = ft.Tabs(
             selected_index=0,
@@ -365,6 +404,7 @@ class CajasView(ft.Container):
         # Montaje del contenedor principal
         self.content = ft.Column([
             ft.Text("Gestión Financiera y Cajas", size=24, weight=ft.FontWeight.BOLD),
+            self.panel_estado_turno_caja,
             self.tabs_cajas,
             self.tab_caja_diaria,
             self.tab_cuentas_cobrar,
@@ -373,6 +413,57 @@ class CajasView(ft.Container):
         ], spacing=15)
 
     def construir_dialogos(self):
+        # 0. Diálogo de Apertura Obligatoria de Caja con Tipo de Cambio del Día
+        self.inp_apertura_monto = ft.TextField(
+            label="Monto Base de Apertura (S/) *",
+            value="0.00",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            prefix_icon=ft.icons.PAYMENTS_OUTLINED,
+            height=44,
+            text_size=14,
+            dense=True
+        )
+        self.inp_apertura_tc = ft.TextField(
+            label="Tipo de Cambio del Día (S/ por $1) *",
+            value=DataManager.formatear_tc(DataManager.tc_actual),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            prefix_icon=ft.icons.CURRENCY_EXCHANGE,
+            height=44,
+            text_size=14,
+            dense=True,
+            on_submit=self.confirmar_apertura_caja_bd
+        )
+        self.btn_confirmar_apertura = ft.ElevatedButton(
+            "Confirmar Apertura de Caja",
+            icon=ft.icons.LOCK_OPEN_ROUNDED,
+            bgcolor="#059669",
+            color=ft.colors.WHITE,
+            on_click=self.confirmar_apertura_caja_bd
+        )
+        self.dialogo_apertura_caja = ft.AlertDialog(
+            title=ft.Row([
+                ft.Icon(ft.icons.POINT_OF_SALE_ROUNDED, color="#059669", size=24),
+                ft.Text("Aperturar Caja y Definir Tipo de Cambio", weight=ft.FontWeight.BOLD, size=17)
+            ], spacing=8),
+            content=ft.Container(
+                width=460,
+                content=ft.Column([
+                    ft.Text(
+                        "Registra el efectivo inicial en gaveta y el Tipo de Cambio vigente para las operaciones del turno:",
+                        size=13,
+                        color=ft.colors.GREY_700
+                    ),
+                    ft.Divider(),
+                    self.inp_apertura_monto,
+                    self.inp_apertura_tc
+                ], spacing=12, tight=True)
+            ),
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda _: self.page.close(self.dialogo_apertura_caja)),
+                self.btn_confirmar_apertura
+            ]
+        )
+
         # 1. Diálogo Arqueo
         self.inp_base_inicial = ft.TextField(label="Base Inicial de Apertura (S/)", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
         self.inp_gastos_salidas = ft.TextField(label="Gastos / Salidas de Caja (S/)", value="0.00", read_only=True, helper_text="Calculado automáticamente desde gastos registrados", col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
@@ -584,9 +675,180 @@ class CajasView(ft.Container):
         hoy_str = str(fecha_local())
         self.input_fecha_caja.value = hoy_str
         self.input_fecha_gastos.value = hoy_str
+        self.actualizar_estado_turno_ui(actualizar_pagina=False)
         self.cargar_datos_cajas()
         self.cargar_cuentas_cobrar()
         self.cargar_gastos_dia()
+
+    def actualizar_estado_turno_ui(self, actualizar_pagina: bool = True) -> dict | None:
+        caja = obtener_caja_abierta()
+        self.caja_abierta_actual = caja
+        if caja:
+            tc_turno = caja.get("tipo_cambio_apertura") or float(DataManager.tc_actual or 3.75)
+            hora_ap = str(caja.get("hora_apertura") or caja.get("hora") or "")[:8]
+            self.panel_estado_turno_caja.bgcolor = "#ECFDF5"
+            self.panel_estado_turno_caja.border = ft.border.all(1.5, "#10B981")
+            self.icono_estado_turno.name = ft.icons.CHECK_CIRCLE_ROUNDED
+            self.icono_estado_turno.color = "#059669"
+            self.lbl_estado_turno_titulo.value = f"CAJA ABIERTA — Turno CC-{caja['id_cierre']:05d}"
+            self.lbl_estado_turno_titulo.color = "#065F46"
+            self.lbl_estado_turno_detalle.value = (
+                f"Fecha: {caja['fecha']}  |  Apertura: {hora_ap}  |  Base: S/ {caja['monto_apertura']:.2f}  |  "
+                f"TC Vigente: S/ {float(DataManager.tc_actual or tc_turno):.3f}  |  Cajero: {str(caja['usuario']).upper()}"
+            )
+            self.lbl_estado_turno_detalle.color = "#047857"
+            self.btn_accion_turno_banner.text = "Arqueo y Cerrar Caja"
+            self.btn_accion_turno_banner.icon = ft.icons.LOCK_CLOCK
+            self.btn_accion_turno_banner.bgcolor = "#1D4ED8"
+            self.btn_accion_turno_banner.on_click = self.abrir_arqueo
+            self.btn_arqueo.disabled = False
+            self.btn_arqueo.bgcolor = ft.colors.GREEN_700
+            self.btn_arqueo.tooltip = "Realizar arqueo y cerrar el turno abierto"
+        else:
+            self.panel_estado_turno_caja.bgcolor = "#FEF2F2"
+            self.panel_estado_turno_caja.border = ft.border.all(1.5, "#DC2626")
+            self.icono_estado_turno.name = ft.icons.LOCK_OUTLINE_ROUNDED
+            self.icono_estado_turno.color = "#DC2626"
+            self.lbl_estado_turno_titulo.value = "CAJA CERRADA — Sin turno activo"
+            self.lbl_estado_turno_titulo.color = "#991B1B"
+            self.lbl_estado_turno_detalle.value = (
+                "Debe aperturar la caja e ingresar el Tipo de Cambio del día para habilitar las ventas."
+            )
+            self.lbl_estado_turno_detalle.color = "#7F1D1D"
+            self.btn_accion_turno_banner.text = "Aperturar Caja"
+            self.btn_accion_turno_banner.icon = ft.icons.LOCK_OPEN_ROUNDED
+            self.btn_accion_turno_banner.bgcolor = "#059669"
+            self.btn_accion_turno_banner.on_click = self.abrir_dialogo_apertura
+            self.btn_arqueo.disabled = True
+            self.btn_arqueo.bgcolor = ft.colors.GREY_500
+            self.btn_arqueo.tooltip = "Primero debe aperturar un turno de caja"
+
+        if actualizar_pagina and self.page:
+            self.page.update()
+        return caja
+
+    def ir_a_apertura_directa(self):
+        self.tabs_cajas.selected_index = 0
+        self.tab_caja_diaria.visible = True
+        self.tab_cuentas_cobrar.visible = False
+        self.tab_gastos_caja.visible = False
+        self.tab_historial_cierres.visible = False
+        self.refrescar_datos()
+        if not self.caja_abierta_actual:
+            self.abrir_dialogo_apertura()
+
+    def abrir_dialogo_apertura(self, e=None):
+        existente = self.actualizar_estado_turno_ui(actualizar_pagina=False)
+        if existente:
+            self.page.open(
+                ft.SnackBar(
+                    ft.Text(f"ℹ️ Ya existe un turno de caja abierto (CC-{existente['id_cierre']:05d}).", color=ft.colors.WHITE),
+                    bgcolor=ft.colors.BLUE_700
+                )
+            )
+            self.page.update()
+            return
+
+        DataManager.recargar_configuracion()
+        tc_precarga = float(DataManager.tc_actual or 3.75)
+        if tc_precarga <= 0:
+            tc_precarga = 3.750
+        self.inp_apertura_monto.value = "0.00"
+        self.inp_apertura_tc.value = f"{tc_precarga:.3f}"
+        self.page.open(self.dialogo_apertura_caja)
+
+    def confirmar_apertura_caja_bd(self, e=None):
+        if self.btn_confirmar_apertura.disabled:
+            return
+        self.btn_confirmar_apertura.disabled = True
+        self.page.update()
+
+        try:
+            raw_base = (self.inp_apertura_monto.value or "").replace(",", ".").strip()
+            if raw_base == "":
+                raise ValueError("⚠️ Ingrese el Monto Base de Apertura (S/ 0.00 o mayor).")
+            try:
+                monto_base = round(float(raw_base), 2)
+            except ValueError:
+                raise ValueError("⚠️ El Monto Base de Apertura debe ser un número válido (>= 0).")
+            if monto_base < 0:
+                raise ValueError("⚠️ El Monto Base de Apertura no puede ser negativo.")
+
+            raw_tc = (self.inp_apertura_tc.value or "").replace(",", ".").strip()
+            try:
+                tc_apertura = round(float(raw_tc), 3) if raw_tc else 0.0
+            except ValueError:
+                raise ValueError("⚠️ Ingrese un Tipo de Cambio numérico válido mayor a 0.")
+            if tc_apertura <= 0:
+                raise ValueError("⚠️ El Tipo de Cambio del Día es obligatorio y debe ser mayor a 0.")
+
+            DataManager.flush_tc_pendiente()
+            ahora_pe = ahora_local()
+            hora_ap_str = ahora_pe.strftime("%H:%M:%S")
+            usr = (getattr(self.page, "nombre_usuario", None) or "").strip() or "Admin"
+            id_usr_ap = int(self.page.id_usuario) if getattr(self.page, "id_usuario", None) else None
+
+            with obtener_cursor(commit=True) as cursor:
+                # Serializar aperturas concurrentes bloqueando la fila maestra de configuración
+                cursor.execute("SELECT id FROM configuracion ORDER BY id ASC LIMIT 1 FOR UPDATE")
+                fila_conf = cursor.fetchone()
+
+                existente = obtener_caja_abierta(cursor=cursor, for_update=True)
+                if existente:
+                    raise ValueError(
+                        f"⚠️ Ya existe una caja abierta (Turno CC-{existente['id_cierre']:05d} por {existente['usuario']})."
+                    )
+
+                cursor.execute(
+                    """INSERT INTO cierres_caja (
+                           fecha, hora, usuario, monto_apertura,
+                           estado_cuadre, estado, hora_apertura, tipo_cambio_apertura, id_usuario_apertura
+                       ) VALUES (%s, %s, %s, %s, 'EN CURSO', 'ABIERTO', %s, %s, %s)""",
+                    (ahora_pe.date(), ahora_pe.time(), usr, monto_base, hora_ap_str, tc_apertura, id_usr_ap)
+                )
+                id_turno_nuevo = cursor.lastrowid
+
+                if fila_conf and fila_conf[0] is not None:
+                    cursor.execute(
+                        "UPDATE configuracion SET tipo_cambio = %s WHERE id = %s",
+                        (tc_apertura, fila_conf[0])
+                    )
+                else:
+                    cursor.execute(
+                        """INSERT INTO configuracion
+                           (id, nombre_negocio, ruc, direccion, referencia, telefono, mensaje_ticket, tipo_cambio)
+                           VALUES (1, 'LIKIO STORE', '', '', '', '', '¡Gracias por su preferencia!', %s)""",
+                        (tc_apertura,)
+                    )
+
+            DataManager.establecer_tc_memoria(tc_apertura)
+            self.page.close(self.dialogo_apertura_caja)
+            self.actualizar_estado_turno_ui(actualizar_pagina=False)
+            self.cargar_historial_cierres()
+            if callable(self.fn_al_cambiar_estado_caja):
+                self.fn_al_cambiar_estado_caja()
+
+            self.page.open(
+                ft.SnackBar(
+                    ft.Text(
+                        f"✅ Caja aperturada (Turno CC-{id_turno_nuevo:05d} | Base: S/ {monto_base:.2f} | TC: S/ {tc_apertura:.3f}).",
+                        color=ft.colors.WHITE,
+                        weight=ft.FontWeight.BOLD
+                    ),
+                    bgcolor=ft.colors.GREEN_700
+                )
+            )
+            es_admin = (str(getattr(self.page, "rol_usuario", "") or "").strip().lower() == "admin")
+            if not es_admin and callable(self.fn_volver_pos):
+                self.fn_volver_pos()
+        except ValueError as ve:
+            self.page.open(ft.SnackBar(ft.Text(str(ve), color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.RED))
+        except Exception as ex:
+            print(f"Error aperturando caja: {ex}")
+            self.page.open(ft.SnackBar(ft.Text(f"❌ Error al aperturar caja: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
+        finally:
+            self.btn_confirmar_apertura.disabled = False
+            self.page.update()
 
     # --- LÓGICA DE CONTROL DE CAJA Y ARQUEO ---
     def cargar_datos_cajas(self, e=None):
@@ -763,60 +1025,141 @@ class CajasView(ft.Container):
         self.page.close(self.dialogo_arqueo)
 
     def abrir_arqueo(self, e=None):
+        caja_act = self.actualizar_estado_turno_ui(actualizar_pagina=False)
+        if not caja_act:
+            self.page.open(
+                ft.SnackBar(
+                    ft.Text("⚠️ No hay una caja abierta para cerrar. Aperture la caja primero.", color=ft.colors.WHITE),
+                    bgcolor=ft.colors.ORANGE_800
+                )
+            )
+            self.page.update()
+            return
+
+        fecha_turno_str = str(caja_act["fecha"])
+        if self.input_fecha_caja.value != fecha_turno_str:
+            self.input_fecha_caja.value = fecha_turno_str
+        self.cargar_datos_cajas()
+
+        self.inp_base_inicial.value = f"{float(caja_act['monto_apertura'] or 0.0):.2f}"
+        self.inp_base_inicial.read_only = True
         self.inp_gastos_salidas.value = f"{self.monto_gastos_dia:.2f}"
+        self.inp_conteo_fisico.value = "0.00"
         self.inp_obs_cierre.value = ""
         self.recalcular_arqueo()
         self.page.open(self.dialogo_arqueo)
 
     def guardar_cierre_turno_formal(self, e=None):
         boton = e.control if (e and hasattr(e, 'control') and e.control) else None
+        if boton and boton.disabled:
+            return
         if boton:
             boton.disabled = True
             self.page.update()
         try:
-            base = float(self.inp_base_inicial.value.replace(",", ".").strip()) if (self.inp_base_inicial.value and self.inp_base_inicial.value.strip()) else 0.0
+            raw_fis = (self.inp_conteo_fisico.value or "").replace(",", ".").strip()
+            try:
+                fisico = round(float(raw_fis), 2) if raw_fis != "" else 0.0
+            except ValueError:
+                raise ValueError("⚠️ Ingrese un monto numérico válido para el Efectivo Físico Contado.")
+            if fisico < 0:
+                raise ValueError("⚠️ El Efectivo Físico Contado no puede ser negativo.")
+
+            caja_previa = obtener_caja_abierta()
+            if not caja_previa:
+                raise ValueError("⚠️ No existe un turno de caja abierto para cerrar.")
+
+            fecha_turno_str = str(caja_previa["fecha"])
+            if self.input_fecha_caja.value != fecha_turno_str:
+                self.input_fecha_caja.value = fecha_turno_str
+            self.cargar_datos_cajas()
+
             gastos = self.totales_cierre_actual.get("gastos", 0.0)
-            fisico = float(self.inp_conteo_fisico.value.replace(",", ".").strip()) if (self.inp_conteo_fisico.value and self.inp_conteo_fisico.value.strip()) else 0.0
             ventas_ef = self.totales_cierre_actual.get("ventas_efectivo", 0.0)
             cob_ef = self.totales_cierre_actual.get("abonos_efectivo", 0.0)
-            
-            esperado = base + ventas_ef + cob_ef + self.garantias_recibidas_pen - self.garantias_devueltas_pen - gastos
-            dif = fisico - esperado
-            
-            if abs(dif) < 0.01:
-                estado_cuadre = "CUADRADO"
-            elif dif > 0:
-                estado_cuadre = "SOBRANTE"
-            else:
-                estado_cuadre = "FALTANTE"
 
             ahora_pe = ahora_local()
-            usr = self.page.nombre_usuario if hasattr(self.page, 'nombre_usuario') and self.page.nombre_usuario else "Admin"
-            obs = self.inp_obs_cierre.value.strip()
+            hora_cie_str = ahora_pe.strftime("%H:%M:%S")
+            usr = (getattr(self.page, "nombre_usuario", None) or "").strip() or "Admin"
+            id_usr_cie = int(self.page.id_usuario) if getattr(self.page, "id_usuario", None) else None
+            obs = (self.inp_obs_cierre.value or "").strip()
 
             with obtener_cursor(commit=True) as cursor:
+                caja_act = obtener_caja_abierta(cursor=cursor, for_update=True)
+                if not caja_act:
+                    raise ValueError("⚠️ El turno de caja ya fue cerrado por otra sesión.")
+
+                id_cierre_act = int(caja_act["id_cierre"])
+                base = float(caja_act["monto_apertura"] or 0.0)
+                esperado = round(
+                    base + ventas_ef + cob_ef + self.garantias_recibidas_pen - self.garantias_devueltas_pen - gastos,
+                    2
+                )
+                dif = round(fisico - esperado, 2)
+                if abs(dif) < 0.01:
+                    estado_cuadre = "CUADRADO"
+                elif dif > 0:
+                    estado_cuadre = "SOBRANTE"
+                else:
+                    estado_cuadre = "FALTANTE"
+
                 cursor.execute("""
-                    INSERT INTO cierres_caja (
-                        fecha, hora, usuario, monto_apertura,
-                        total_ventas_efectivo, total_ventas_yape, total_ventas_transferencia, total_ventas_tarjeta, total_ventas_dolares,
-                        total_abonos_cobrados, total_gastos,
-                        efectivo_esperado, efectivo_real_conteo, diferencia, estado_cuadre, observaciones
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    UPDATE cierres_caja
+                    SET hora = %s,
+                        usuario = %s,
+                        monto_apertura = %s,
+                        total_ventas_efectivo = %s,
+                        total_ventas_yape = %s,
+                        total_ventas_transferencia = %s,
+                        total_ventas_tarjeta = %s,
+                        total_ventas_dolares = %s,
+                        total_abonos_cobrados = %s,
+                        total_gastos = %s,
+                        garantias_recibidas = %s,
+                        garantias_devueltas = %s,
+                        efectivo_esperado = %s,
+                        efectivo_real_conteo = %s,
+                        diferencia = %s,
+                        estado_cuadre = %s,
+                        observaciones = %s,
+                        estado = 'CERRADO',
+                        hora_cierre = %s,
+                        id_usuario_cierre = %s
+                    WHERE id_cierre = %s
                 """, (
-                    ahora_pe.date(), ahora_pe.time(), usr, base,
-                    ventas_ef, self.totales_cierre_actual.get("ventas_yape", 0.0), self.totales_cierre_actual.get("ventas_transferencia", 0.0), self.totales_cierre_actual.get("ventas_tarjeta", 0.0), self.totales_cierre_actual.get("ventas_dolares", 0.0),
-                    cob_ef, gastos,
-                    esperado, fisico, dif, estado_cuadre, obs
+                    ahora_pe.time(),
+                    usr,
+                    base,
+                    ventas_ef,
+                    self.totales_cierre_actual.get("ventas_yape", 0.0),
+                    self.totales_cierre_actual.get("ventas_transferencia", 0.0),
+                    self.totales_cierre_actual.get("ventas_tarjeta", 0.0),
+                    self.totales_cierre_actual.get("ventas_dolares", 0.0),
+                    cob_ef,
+                    gastos,
+                    self.garantias_recibidas_pen,
+                    self.garantias_devueltas_pen,
+                    esperado,
+                    fisico,
+                    dif,
+                    estado_cuadre,
+                    obs,
+                    hora_cie_str,
+                    id_usr_cie,
+                    id_cierre_act
                 ))
-                id_nuevo_cierre = cursor.lastrowid
 
             self.page.close(self.dialogo_arqueo)
-            self.page.open(ft.SnackBar(ft.Text(f"✅ Turno cerrado formalmente (N° CC-{id_nuevo_cierre:05d}).", color=ft.colors.WHITE), bgcolor=ft.colors.GREEN))
-            exportar_cierre_turno_pdf(self.page, id_nuevo_cierre)
+            self.actualizar_estado_turno_ui(actualizar_pagina=False)
             self.cargar_historial_cierres()
+            if callable(self.fn_al_cambiar_estado_caja):
+                self.fn_al_cambiar_estado_caja()
+            exportar_cierre_turno_pdf(self.page, id_cierre_act)
+        except ValueError as ve:
+            self.page.open(ft.SnackBar(ft.Text(str(ve), color=ft.colors.WHITE, weight=ft.FontWeight.BOLD), bgcolor=ft.colors.RED))
         except Exception as ex:
             print(f"Error al guardar cierre de turno: {ex}")
-            self.page.open(ft.SnackBar(ft.Text(f"❌ Error al guardar cierre: {ex}"), bgcolor=ft.colors.RED))
+            self.page.open(ft.SnackBar(ft.Text(f"❌ Error al guardar cierre: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
         finally:
             if boton:
                 boton.disabled = False
@@ -1402,22 +1745,33 @@ class CajasView(ft.Container):
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("""
-                    SELECT id_cierre, fecha, hora, usuario, monto_apertura, efectivo_esperado, efectivo_real_conteo, diferencia, estado_cuadre
+                    SELECT id_cierre, fecha, hora, usuario, monto_apertura,
+                           efectivo_esperado, efectivo_real_conteo, diferencia, estado_cuadre,
+                           COALESCE(estado, 'CERRADO')
                     FROM cierres_caja ORDER BY id_cierre DESC LIMIT 50
                 """)
                 filas = cursor.fetchall()
                 if filas:
                     for f in filas:
-                        cid, cfe, cho, cusr, cape, cesp, cfis, cdif, cest = f
-                        color_est = ft.colors.GREEN_700 if cest == "CUADRADO" else (ft.colors.BLUE_700 if cest == "SOBRANTE" else ft.colors.RED_700)
+                        cid, cfe, cho, cusr, cape, cesp, cfis, cdif, cest, est_turno = f
+                        es_abierto_hist = (str(est_turno or "CERRADO").strip().upper() == "ABIERTO")
+                        if es_abierto_hist:
+                            lbl_badge = "ABIERTO"
+                            color_est = "#0D9488"
+                        else:
+                            lbl_badge = str(cest)
+                            color_est = ft.colors.GREEN_700 if cest == "CUADRADO" else (ft.colors.BLUE_700 if cest == "SOBRANTE" else ft.colors.RED_700)
                         badge_est = ft.Container(
-                            content=ft.Text(str(cest), size=11, weight=ft.FontWeight.BOLD, color=ft.colors.WHITE),
+                            content=ft.Text(lbl_badge, size=11, weight=ft.FontWeight.BOLD, color=ft.colors.WHITE),
                             bgcolor=color_est,
                             padding=ft.padding.symmetric(horizontal=8, vertical=4),
                             border_radius=6
                         )
                         btn_reimprimir = ft.IconButton(
-                            icon=ft.icons.PRINT, icon_color=ft.colors.BLUE_700, tooltip="Reimprimir Ticket de Cierre",
+                            icon=ft.icons.PRINT,
+                            icon_color=ft.colors.GREY_400 if es_abierto_hist else ft.colors.BLUE_700,
+                            disabled=es_abierto_hist,
+                            tooltip="Turno en curso (cierre la caja para imprimir)" if es_abierto_hist else "Reimprimir Ticket de Cierre",
                             on_click=lambda ev, ic=cid: exportar_cierre_turno_pdf(self.page, ic)
                         )
                         self.tabla_cierres_caja.rows.append(ft.DataRow(cells=[
@@ -1426,9 +1780,9 @@ class CajasView(ft.Container):
                             ft.DataCell(ft.Text(str(cho)[:8])),
                             ft.DataCell(ft.Text(str(cusr).upper())),
                             ft.DataCell(ft.Text(f"{float(cape):.2f}")),
-                            ft.DataCell(ft.Text(f"{float(cesp):.2f}")),
-                            ft.DataCell(ft.Text(f"{float(cfis):.2f}", weight=ft.FontWeight.BOLD)),
-                            ft.DataCell(ft.Text(f"{float(cdif):+.2f}", weight=ft.FontWeight.BOLD, color=color_est)),
+                            ft.DataCell(ft.Text("-" if es_abierto_hist else f"{float(cesp):.2f}")),
+                            ft.DataCell(ft.Text("-" if es_abierto_hist else f"{float(cfis):.2f}", weight=ft.FontWeight.BOLD)),
+                            ft.DataCell(ft.Text("-" if es_abierto_hist else f"{float(cdif):+.2f}", weight=ft.FontWeight.BOLD, color=color_est)),
                             ft.DataCell(badge_est),
                             ft.DataCell(btn_reimprimir)
                         ]))

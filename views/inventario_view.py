@@ -1857,6 +1857,103 @@ class InventarioView(ft.Container):
         ic_c_pen = ft.TextField(label="C. Caja (S/)", value=f"{c_c_pen:.2f}", visible=vis_pen, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
         ic_c_usd = ft.TextField(label="C. Caja ($)", value=f"{c_c_usd:.2f}", visible=vis_usd, col={"sm": 6, "md": col_c_md}, **self.estilo_input)
 
+        # CALCULADORA INTEGRADA DE COSTO POR EMPAQUE -> COSTO UNITARIO (S/ o $)
+        def _construir_opciones_calc_empaque_ed():
+            prod_ref_calc = DataManager.obtener_producto_por_id(int(id_prod), prod) or prod
+            opciones_ce = [ft.dropdown.Option(key="__MANUAL__", text="✏️ Manual (Escribir unids.)")]
+            unids_base_ce = max(1, int(prod_ref_calc.get("unidades_por_caja", 1) or 1))
+            if unids_base_ce > 1:
+                opciones_ce.append(
+                    ft.dropdown.Option(
+                        key=f"BASE:{unids_base_ce}",
+                        text=f"📦 Caja / Empaque Base (x{unids_base_ce} uds)"
+                    )
+                )
+            for pe_c in prod_ref_calc.get("empaques", []):
+                pe_id_c = pe_c.get("id", 0)
+                u_pe_c = max(1, int(pe_c.get("unidades_contenidas", 1) or 1))
+                nom_pe_c = str(pe_c.get("nombre_empaque") or "Empaque").strip()
+                opciones_ce.append(
+                    ft.dropdown.Option(
+                        key=f"PE:{pe_id_c}:{u_pe_c}",
+                        text=f"📦 {nom_pe_c} (x{u_pe_c} uds)"
+                    )
+                )
+            if len(opciones_ce) > 1:
+                def_key = opciones_ce[1].key
+                def_unids = int(def_key.split(":")[-1])
+            else:
+                def_key = "__MANUAL__"
+                def_unids = 12
+            return opciones_ce, def_key, def_unids
+
+        ops_ce_ini, key_ce_ini, unids_ce_ini = _construir_opciones_calc_empaque_ed()
+        mon_ce_ini = "USD" if (tiene_usd and not tiene_pen) else "PEN"
+        costo_emp_ini = (
+            f"{c_c_usd:.2f}" if (mon_ce_ini == "USD" and c_c_usd > 0)
+            else (f"{c_c_pen:.2f}" if (mon_ce_ini == "PEN" and c_c_pen > 0) else "")
+        )
+
+        dd_calc_empaque_ed = ft.Dropdown(
+            label="Empaque Configurado",
+            options=ops_ce_ini,
+            value=key_ce_ini,
+            col={"sm": 12, "md": 4},
+            **self.estilo_input
+        )
+        in_calc_unids_ed = ft.TextField(
+            label="Unids. Contenidas",
+            value=str(unids_ce_ini),
+            keyboard_type=ft.KeyboardType.NUMBER,
+            text_align=ft.TextAlign.CENTER,
+            col={"sm": 4, "md": 2},
+            **self.estilo_input
+        )
+        dd_calc_moneda_ed = ft.Dropdown(
+            label="Moneda",
+            options=[
+                ft.dropdown.Option(key="PEN", text="Soles (S/)"),
+                ft.dropdown.Option(key="USD", text="Dólares ($)")
+            ],
+            value=mon_ce_ini,
+            col={"sm": 4, "md": 2},
+            **self.estilo_input
+        )
+        in_calc_costo_emp_ed = ft.TextField(
+            label="Costo del Empaque",
+            value=costo_emp_ini,
+            hint_text="0.00",
+            keyboard_type=ft.KeyboardType.NUMBER,
+            text_align=ft.TextAlign.RIGHT,
+            col={"sm": 4, "md": 2},
+            **self.estilo_input
+        )
+        lbl_res_calc_emp_ed = ft.Text(
+            "Costo Unitario Resultante: — (Ingresa costo del empaque y unidades > 0)",
+            size=12,
+            weight=ft.FontWeight.BOLD,
+            color="#334155"
+        )
+        badge_res_calc_emp_ed = ft.Container(
+            content=lbl_res_calc_emp_ed,
+            padding=ft.padding.symmetric(horizontal=10, vertical=6),
+            bgcolor="#EFF6FF",
+            border=ft.border.all(1, "#BFDBFE"),
+            border_radius=6
+        )
+        btn_aplicar_calc_emp_ed = ft.ElevatedButton(
+            "Aplicar a S/" if mon_ce_ini == "PEN" else "Aplicar a $",
+            icon=ft.icons.CHECK_CIRCLE_OUTLINE,
+            style=ft.ButtonStyle(
+                bgcolor="#2563EB",
+                color=ft.colors.WHITE,
+                shape=ft.RoundedRectangleBorder(radius=8)
+            ),
+            height=42,
+            tooltip="Aplicar el costo unitario calculado al campo C. Unid del producto",
+            col={"sm": 12, "md": 2}
+        )
+
         # PRECIOS DE VENTA SIMPLIFICADOS: Únicamente Precio Unidad (S/ y $) y Precio Empaque (S/ y $)
         ip_u_pen = ft.TextField(label="P. Unidad (S/)", value=f"{p_u_pen:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
         ip_u_usd = ft.TextField(label="P. Unidad ($)", value=f"{p_u_usd:.2f}", col={"sm": 6, "md": 6}, **self.estilo_input)
@@ -2052,6 +2149,128 @@ class InventarioView(ft.Container):
         ):
             ctrl_ed_calc.on_change = recalcular_margenes_edicion
 
+        def _obtener_resultado_calc_empaque_ed() -> tuple[float, float, float]:
+            raw_costo = str(in_calc_costo_emp_ed.value or "").replace(",", ".").strip()
+            raw_unids = str(in_calc_unids_ed.value or "").replace(",", ".").strip()
+            try:
+                costo_emp_v = float(raw_costo) if raw_costo else 0.0
+            except ValueError:
+                costo_emp_v = 0.0
+            try:
+                unids_v = float(raw_unids) if raw_unids else 0.0
+            except ValueError:
+                unids_v = 0.0
+            if costo_emp_v <= 0 or unids_v <= 0:
+                return 0.0, costo_emp_v, unids_v
+            return (costo_emp_v / unids_v), costo_emp_v, unids_v
+
+        def recalcular_calc_empaque_ed(ev=None, actualizar_ui_modal: bool = True):
+            mon_ce = (dd_calc_moneda_ed.value or "PEN").upper()
+            simb_ce = "$" if mon_ce == "USD" else "S/"
+            btn_aplicar_calc_emp_ed.text = f"Aplicar a {simb_ce}"
+
+            costo_uni_res, _, _ = _obtener_resultado_calc_empaque_ed()
+            if costo_uni_res > 0:
+                lbl_res_calc_emp_ed.value = (
+                    f"Costo Unitario Resultante: {simb_ce} {costo_uni_res:.4f}  "
+                    f"(Ref. 2 dec.: {simb_ce} {costo_uni_res:.2f})"
+                )
+                lbl_res_calc_emp_ed.color = "#1E3A8A"
+                badge_res_calc_emp_ed.bgcolor = "#EFF6FF"
+                badge_res_calc_emp_ed.border = ft.border.all(1, "#93C5FD")
+            else:
+                lbl_res_calc_emp_ed.value = "Costo Unitario Resultante: — (Ingresa costo del empaque y unidades > 0)"
+                lbl_res_calc_emp_ed.color = "#64748B"
+                badge_res_calc_emp_ed.bgcolor = "#F8FAFC"
+                badge_res_calc_emp_ed.border = ft.border.all(1, "#CBD5E1")
+
+            if actualizar_ui_modal and self.page:
+                self.page.update()
+
+        def al_cambiar_empaque_calc_ed(ev):
+            clave_sel = str(dd_calc_empaque_ed.value or "__MANUAL__")
+            if clave_sel != "__MANUAL__" and ":" in clave_sel:
+                unids_part = clave_sel.split(":")[-1]
+                if unids_part.isdigit() and int(unids_part) > 0:
+                    in_calc_unids_ed.value = unids_part
+            recalcular_calc_empaque_ed(actualizar_ui_modal=True)
+
+        def al_cambiar_unids_manual_calc_ed(ev):
+            clave_sel = str(dd_calc_empaque_ed.value or "__MANUAL__")
+            val_txt = (in_calc_unids_ed.value or "").strip()
+            if clave_sel != "__MANUAL__" and ":" in clave_sel:
+                if clave_sel.split(":")[-1] != val_txt:
+                    dd_calc_empaque_ed.value = "__MANUAL__"
+            recalcular_calc_empaque_ed(actualizar_ui_modal=True)
+
+        def _refrescar_opciones_calc_empaque_ed():
+            nuevas_ops, nueva_key_def, nuevas_unids_def = _construir_opciones_calc_empaque_ed()
+            claves_validas = {op.key for op in nuevas_ops}
+            dd_calc_empaque_ed.options = nuevas_ops
+            if dd_calc_empaque_ed.value not in claves_validas:
+                dd_calc_empaque_ed.value = nueva_key_def
+                in_calc_unids_ed.value = str(nuevas_unids_def)
+
+        def aplicar_costo_calc_empaque_ed(ev):
+            costo_uni_res, _, _ = _obtener_resultado_calc_empaque_ed()
+            if costo_uni_res <= 0:
+                self.mostrar_mensaje("⚠️ Ingresa un costo del empaque y cantidad de unidades válidos (> 0).", ft.colors.RED)
+                return
+
+            mon_ce = (dd_calc_moneda_ed.value or "PEN").upper()
+            if mon_ce == "USD":
+                ic_u_usd.visible = True
+                ic_c_usd.visible = True
+                ic_u_usd.value = f"{costo_uni_res:.2f}"
+                simb_ap = "$"
+            else:
+                ic_u_pen.visible = True
+                ic_c_pen.visible = True
+                ic_u_pen.value = f"{costo_uni_res:.2f}"
+                simb_ap = "S/"
+
+            nuevo_col_md = 3 if (ic_u_pen.visible and ic_u_usd.visible) else 6
+            for ctrl_c_vis in (ic_u_pen, ic_u_usd, ic_c_pen, ic_c_usd):
+                ctrl_c_vis.col = {"sm": 6, "md": nuevo_col_md}
+
+            recalcular_margenes_edicion(actualizar_ui_modal=False)
+            self.mostrar_mensaje(
+                f"✅ Costo unitario aplicado a C. Unid ({simb_ap}): {simb_ap} {costo_uni_res:.2f} (exacto: {simb_ap} {costo_uni_res:.4f}).",
+                ft.colors.GREEN_700
+            )
+
+        dd_calc_empaque_ed.on_change = al_cambiar_empaque_calc_ed
+        in_calc_unids_ed.on_change = al_cambiar_unids_manual_calc_ed
+        dd_calc_moneda_ed.on_change = recalcular_calc_empaque_ed
+        in_calc_costo_emp_ed.on_change = recalcular_calc_empaque_ed
+        btn_aplicar_calc_emp_ed.on_click = aplicar_costo_calc_empaque_ed
+
+        panel_calc_costo_empaque_ed = ft.Container(
+            padding=10,
+            bgcolor="#F8FAFC",
+            border=ft.border.all(1, "#CBD5E1"),
+            border_radius=10,
+            content=ft.Column([
+                ft.Row([
+                    ft.Icon(ft.icons.CALCULATE_OUTLINED, size=17, color="#2563EB"),
+                    ft.Text(
+                        "Calculadora de Costo Unitario por Empaque",
+                        size=12,
+                        weight=ft.FontWeight.BOLD,
+                        color="#1E293B"
+                    )
+                ], spacing=6),
+                ft.ResponsiveRow([
+                    dd_calc_empaque_ed,
+                    in_calc_unids_ed,
+                    dd_calc_moneda_ed,
+                    in_calc_costo_emp_ed,
+                    btn_aplicar_calc_emp_ed
+                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                badge_res_calc_emp_ed
+            ], spacing=6, tight=True)
+        )
+
         def agregar_empaque_ed_bd(ev):
             nom_e = (in_emp_nom_ed.value or "").strip()
             uni_str = (in_emp_uni_ed.value or "").strip()
@@ -2081,6 +2300,8 @@ class InventarioView(ft.Container):
                 in_emp_pen_ed.value = "0.00"
                 in_emp_usd_ed.value = "0.00"
                 self._notificar_actualizacion_cache_pos()
+                _refrescar_opciones_calc_empaque_ed()
+                recalcular_calc_empaque_ed(actualizar_ui_modal=False)
                 recalcular_margenes_edicion(actualizar_ui_modal=False)
                 self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
                 self.mostrar_mensaje(f"✅ Empaque '{nom_e}' añadido.", ft.colors.GREEN)
@@ -2092,12 +2313,15 @@ class InventarioView(ft.Container):
                 with obtener_cursor(commit=True) as cursor:
                     cursor.execute("DELETE FROM producto_empaques WHERE id = %s", (id_empaque,))
                 self._notificar_actualizacion_cache_pos()
+                _refrescar_opciones_calc_empaque_ed()
+                recalcular_calc_empaque_ed(actualizar_ui_modal=False)
                 recalcular_margenes_edicion(actualizar_ui_modal=False)
                 self.filtrar_tabla_inventario_memoria(actualizar_ui=False)
                 self.mostrar_mensaje("🗑️ Empaque eliminado.", ft.colors.ORANGE_800)
             except Exception as ex:
                 self.mostrar_mensaje(f"❌ Error al eliminar empaque: {ex}", ft.colors.RED)
 
+        recalcular_calc_empaque_ed(actualizar_ui_modal=False)
         recalcular_margenes_edicion(actualizar_ui_modal=False)
 
         panel_precios_base_ed = ft.Container(
@@ -2199,6 +2423,7 @@ class InventarioView(ft.Container):
                 ft.Divider(),
                 ft.Text("COSTOS DE COMPRA", weight=ft.FontWeight.BOLD, color=ft.colors.RED_700),
                 ft.ResponsiveRow([ic_u_pen, ic_u_usd, ic_c_pen, ic_c_usd]),
+                panel_calc_costo_empaque_ed,
                 ft.Divider(),
                 ft.Text("PRECIOS DE VENTA", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700),
                 ft.ResponsiveRow([panel_precios_base_ed, panel_empaques_extra_ed])

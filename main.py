@@ -166,7 +166,11 @@ def main(page: ft.Page):
         page.title = f"{nom_upper} - Sistema de Gestión{sufijo_modo}"
         page.update()
 
-    vista_cajas = CajasView(page, fn_solicitar_password=solicitar_password)
+    vista_cajas = CajasView(
+        page,
+        fn_solicitar_password=solicitar_password,
+        fn_al_cambiar_estado_caja=lambda: vista_pos.verificar_estado_caja(actualizar_pagina=True),
+    )
     vista_inventario = InventarioView(
         page,
         solicitar_password,
@@ -180,7 +184,8 @@ def main(page: ft.Page):
         page,
         fn_ver_nota_venta=lambda id_v, cod: vista_pos.ver_nota_venta(id_v, cod),
         fn_solicitar_password=solicitar_password,
-        fn_cargar_inventario=lambda: vista_inventario.cargar_datos_inventario(recargar_bd=True)
+        fn_cargar_inventario=lambda: vista_inventario.cargar_datos_inventario(recargar_bd=True),
+        fn_cargar_proforma_pos=lambda id_pf: cargar_proforma_en_pos(id_pf)
     )
     vista_config = ConfigView(page, fn_actualizar_nombre_negocio=actualizar_nombre_negocio_ui)
 
@@ -193,6 +198,33 @@ def main(page: ft.Page):
         "Reportes": vista_reportes,
         "Configuración": vista_config
     }
+
+    def volver_a_ventas():
+        for nombre, vista in vistas.items():
+            vista.visible = (nombre == "Ventas")
+        vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
+        vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        page.update()
+
+    def ir_a_aperturar_caja():
+        DataManager.flush_tc_pendiente()
+        for nombre, vista in vistas.items():
+            vista.visible = (nombre == "Cajas")
+        vista_cajas.ir_a_apertura_directa()
+        page.update()
+
+    def cargar_proforma_en_pos(id_pf):
+        """Traslada una proforma desde Reportes al POS para editarla y convertirla en Nota de Venta."""
+        DataManager.flush_tc_pendiente()
+        for nombre, vista in vistas.items():
+            vista.visible = (nombre == "Ventas")
+        vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
+        vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        page.update()
+        vista_pos.cargar_proforma_en_carrito(id_pf)
+
+    vista_pos.fn_ir_aperturar_caja = ir_a_aperturar_caja
+    vista_cajas.fn_volver_pos = volver_a_ventas
 
     # -------------------------------------------------------------
     # 3. ENRUTADOR Y CONTROL DE NAVEGACIÓN
@@ -208,6 +240,7 @@ def main(page: ft.Page):
         # Disparar actualización inicial según la vista seleccionada (usando caché en memoria para Ventas e Inventario)
         if nombre_boton == "Ventas":
             vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
+            vista_pos.verificar_estado_caja(actualizar_pagina=False)
         elif nombre_boton == "Inventario":
             vista_inventario.cargar_datos_inventario(recargar_bd=False, actualizar_ui=False)
         elif nombre_boton == "Compras / Ingresos":
@@ -398,6 +431,8 @@ def main(page: ft.Page):
         vista_login.visible = False
         vista_dashboard.visible = True
         aplicar_permisos_usuario()
+        vista_cajas.actualizar_estado_turno_ui(actualizar_pagina=False)
+        vista_pos.verificar_estado_caja(actualizar_pagina=True)
 
     btn_login = ft.ElevatedButton(
         "Iniciar Sesión", 
@@ -474,6 +509,8 @@ def main(page: ft.Page):
         vista_login.visible = False
         vista_dashboard.visible = True
         aplicar_permisos_usuario()
+        vista_cajas.actualizar_estado_turno_ui(actualizar_pagina=False)
+        vista_pos.verificar_estado_caja(actualizar_pagina=False)
     else:
         _limpiar_storage_sesion(page)
         page.id_usuario = None
