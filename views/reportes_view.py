@@ -283,7 +283,7 @@ class ReportesView(ft.Container):
                            (SELECT COUNT(*) FROM detalle_proformas dp WHERE dp.id_proforma = pr.id),
                            pr.id_venta_convertida
                     FROM proformas pr
-                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) COLLATE utf8mb4_general_ci = c.dni COLLATE utf8mb4_general_ci
                     ORDER BY pr.id DESC
                     LIMIT 500
                 """)

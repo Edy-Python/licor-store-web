@@ -385,7 +385,7 @@ class CajasView(ft.Container):
                     self.lbl_estado_turno_detalle
                 ], spacing=2, expand=True, tight=True),
                 self.btn_accion_turno_banner
-            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         )
 
         # --- NAVEGACIÓN POR PESTAÑAS ---

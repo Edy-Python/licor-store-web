@@ -902,7 +902,7 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
                            COALESCE(NULLIF(TRIM(pr.cliente_celular), ''), c.celular, ''),
                            COALESCE(NULLIF(TRIM(pr.cliente_direccion), ''), c.direccion, 'Tacna')
                     FROM proformas pr
-                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) COLLATE utf8mb4_general_ci = c.dni COLLATE utf8mb4_general_ci
                     WHERE pr.id = %s
                 """, (id_proforma,))
                 cabecera = cursor.fetchone()
@@ -915,7 +915,7 @@ def exportar_proforma_pdf(page: ft.Page, id_proforma, codigo_proforma=None, tipo
                            COALESCE(c.celular, ''),
                            COALESCE(c.direccion, 'Tacna')
                     FROM proformas pr
-                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) COLLATE utf8mb4_general_ci = c.dni COLLATE utf8mb4_general_ci
                     WHERE pr.id = %s
                 """, (id_proforma,))
                 cabecera = cursor.fetchone()

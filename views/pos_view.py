@@ -1491,7 +1491,7 @@ class PosView(ft.Container):
                     expand=True
                 ),
                 self.btn_ir_aperturar_caja
-            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         )
 
         self.txt_banner_proforma = ft.Text("", size=14, weight=ft.FontWeight.BOLD, color="#1E3A8A", expand=True)
@@ -1513,7 +1513,7 @@ class PosView(ft.Container):
                     style=ft.ButtonStyle(color="#B91C1C"),
                     on_click=self.cancelar_vinculacion_proforma
                 )
-            ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER, wrap=True)
+            ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         )
 
         self.content = ft.Column([
@@ -3755,7 +3755,7 @@ class PosView(ft.Container):
                            COALESCE(NULLIF(TRIM(pr.cliente_direccion), ''), c.direccion, ''),
                            COALESCE(pr.moneda, 'PEN'), pr.total_pen, pr.total_usd
                     FROM proformas pr
-                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) = c.dni
+                    LEFT JOIN clientes c ON CAST(pr.id_cliente AS CHAR) COLLATE utf8mb4_general_ci = c.dni COLLATE utf8mb4_general_ci
                     WHERE pr.id = %s
                 """, (id_proforma,))
                 cab = cursor.fetchone()
