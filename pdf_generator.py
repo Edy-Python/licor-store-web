@@ -312,9 +312,13 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
             else:
                 divisor, emp_real = 0, emp
 
+            productos_distintos = {str(it[0]).strip().upper() for it in data["items"]}
             if divisor > 0 and data["cant"] >= divisor and (data["cant"] % divisor == 0):
                 cant_real = data["cant"] // divisor
-                nombre_consolidado = f"{grupo} SURTIDO {pres}"
+                if len(productos_distintos) >= 2:
+                    nombre_consolidado = f"{grupo} SURTIDO {pres}"
+                else:
+                    nombre_consolidado = str(data["items"][0][0])
                 monto_base_combo = data["sub_pen"] if data["sub_pen"] > 0 else data["sub_usd"]
                 pu_real = monto_base_combo / cant_real if cant_real > 0 else 0.0
                 detalles.append([nombre_consolidado, cant_real, emp_real, pu_real, data["sub_pen"], data["sub_usd"]])

@@ -1131,6 +1131,13 @@ class PosView(ft.Container):
             on_change=self.cambiar_switch_precio_caja
         )
 
+        self.switch_armar_mix = ft.Switch(
+            label="🔀 Armar Mix",
+            value=False,
+            active_color="#059669",
+            tooltip="Actívalo para combinar varios sabores de un mismo grupo surtido en un empaque"
+        )
+
         self.lbl_chip_surtido_pos = ft.Text(
             "",
             size=12,
@@ -1185,6 +1192,7 @@ class PosView(ft.Container):
         )
         self.dialogo_surtidor = ft.AlertDialog(
             title=ft.Text("Armar Combo Surtido", weight=ft.FontWeight.BOLD),
+            on_dismiss=self._al_cerrar_dialogo_surtidor,
             content=ft.Container(
                 width=450,
                 content=ft.Column([
@@ -1195,7 +1203,7 @@ class PosView(ft.Container):
                 ], tight=True)
             ),
             actions=[
-                ft.TextButton("Cancelar", on_click=lambda e: self.page.close(self.dialogo_surtidor)),
+                ft.TextButton("Cancelar", on_click=self.cancelar_surtidor),
                 self.btn_confirmar_surtidor
             ]
         )
@@ -1369,7 +1377,8 @@ class PosView(ft.Container):
                 self.fila_categorias,
                 ft.Row([
                     ft.Container(content=self.input_buscar, expand=True),
-                    self.switch_precio_caja
+                    self.switch_precio_caja,
+                    self.switch_armar_mix
                 ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
                 self.chip_grupo_surtido_pos,
                 self.lista_resultados,
@@ -2708,8 +2717,8 @@ class PosView(ft.Container):
             precio_emp_pen = info_emp["precio_pen"]
             precio_emp_usd = info_emp["precio_usd"]
 
-            # LÓGICA COMBO SURTIDO (cuando pertenece a un grupo_surtido y el empaque contiene > 1 unidad)
-            if grupo_sur and unidades_empaque > 1:
+            # LÓGICA COMBO SURTIDO (solo cuando el switch "Armar Mix" está activo, pertenece a un grupo_surtido y el empaque contiene > 1 unidad)
+            if bool(self.switch_armar_mix.value) and grupo_sur and unidades_empaque > 1:
                 unidades_requeridas = unidades_empaque * cant_ingresada
                 p_emp_eval, conv_tc_surt, p_base_usd_surt = self._evaluar_precio_con_tc(precio_emp_pen, precio_emp_usd, moneda)
                 p_total_combo = round(p_emp_eval * cant_ingresada, 2)
@@ -2938,6 +2947,17 @@ class PosView(ft.Container):
                 item["text_cant"].value = str(item["cant"])
                 self.actualizar_contador_surtidor()
 
+    def _al_cerrar_dialogo_surtidor(self, e=None):
+        if self.switch_armar_mix.value:
+            self.switch_armar_mix.value = False
+            if self.page:
+                self.page.update()
+
+    def cancelar_surtidor(self, e=None):
+        self.switch_armar_mix.value = False
+        self.page.close(self.dialogo_surtidor)
+        self.page.update()
+
     def confirmar_surtidor(self, e):
         conv_tc_surt = bool(self.surtidor_estado.get("convertido_por_tc", False))
         p_base_u_usd = float(self.surtidor_estado.get("precio_base_u_usd", 0.0))
@@ -2945,7 +2965,9 @@ class PosView(ft.Container):
 
         items_activos = [it for it in self.surtidor_items if it["cant"] > 0]
         if not items_activos:
+            self.switch_armar_mix.value = False
             self.page.close(self.dialogo_surtidor)
+            self.page.update()
             return
 
         pu_pen_base = float(self.surtidor_estado.get("precio_u_pen", 0.0))
@@ -2953,8 +2975,105 @@ class PosView(ft.Container):
         req_total = int(self.surtidor_estado.get("requeridas", 0) or sum(it["cant"] for it in items_activos))
         total_obj_pen = float(self.surtidor_estado.get("total_combo_pen", round(pu_pen_base * req_total, 2)))
         total_obj_usd = float(self.surtidor_estado.get("total_combo_usd", round(pu_usd_base * req_total, 2)))
-        cant_combos = int(self.surtidor_estado.get("cant_combos", 1) or 1)
+        cant_combos = max(1, int(self.surtidor_estado.get("cant_combos", 1) or 1))
         p_emp_base_usd = float(self.surtidor_estado.get("precio_emp_base_usd", 0.0))
+
+        # Si se eligió 1 solo producto en el surtidor, agregar fila normal con su empaque real (NO como Mix ...)
+        if len(items_activos) == 1:
+            unico = items_activos[0]
+            id_unico = int(unico["id"])
+            prod_mem_u = DataManager.obtener_producto_por_id(id_unico)
+            grupo_u = str(prod_mem_u.get("grupo_surtido") or "").strip().upper() if prod_mem_u else ""
+            unids_caja_u = max(1, int(prod_mem_u.get("unidades_por_caja", 1) or 1)) if prod_mem_u else 1
+            empaque_base = str(self.surtidor_estado.get("empaque_base") or "Empaque")
+            unidades_empaque = max(1, int(self.surtidor_estado.get("unidades_empaque", 1) or 1))
+            etiqueta_tipo = f"{empaque_base} (x{unidades_empaque})" if unidades_empaque > 1 else empaque_base
+
+            es_usd_u = (total_obj_usd > 0 and total_obj_pen == 0) or (pu_usd_base > 0 and pu_pen_base == 0)
+            moneda_u = "USD" if es_usd_u else "PEN"
+            total_combo = total_obj_usd if es_usd_u else total_obj_pen
+            precio_unitario = round(total_combo / cant_combos, 2)
+            sub_pen_u = round(total_obj_pen, 2) if moneda_u == "PEN" else 0.00
+            sub_usd_u = round(total_obj_usd, 2) if moneda_u == "USD" else 0.00
+
+            id_formateado_u = str(id_unico).zfill(3)
+            inp_sub_pen_u = self.crear_input_subtotal_fila(sub_pen_u, "PEN")
+            inp_sub_usd_u = self.crear_input_subtotal_fila(sub_usd_u, "USD")
+
+            lbl_badge_tc_u = None
+            tc_aplicado_u = round(tc_actual, 3) if conv_tc_surt else None
+            if conv_tc_surt:
+                lbl_badge_tc_u = ft.Text(
+                    f"TC: {tc_actual:.3f} (${p_emp_base_usd:.2f})",
+                    size=10,
+                    color="#1D4ED8",
+                    weight=ft.FontWeight.BOLD
+                )
+                contenido_desc_u = ft.Column([
+                    ft.Text(str(unico["nombre"]), size=12, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+                    ft.Container(
+                        padding=ft.padding.symmetric(horizontal=5, vertical=1),
+                        bgcolor="#DBEAFE",
+                        border_radius=4,
+                        content=lbl_badge_tc_u
+                    )
+                ], spacing=2, tight=True)
+                ctrl_pu_u = ft.Text(
+                    f"{precio_unitario:.2f}",
+                    color="#1D4ED8",
+                    weight=ft.FontWeight.W_600,
+                    tooltip=f"Convertido de ${p_emp_base_usd:.2f} × TC ({tc_actual:.3f})"
+                )
+            else:
+                contenido_desc_u = ft.Text(str(unico["nombre"]), size=12, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS)
+                ctrl_pu_u = ft.Text(f"{precio_unitario:.2f}")
+
+            nueva_fila_u = ft.DataRow(
+                data={
+                    "id_producto": id_unico,
+                    "nombre_producto": unico["nombre"],
+                    "nombre_empaque": empaque_base,
+                    "unidades_contenidas": unidades_empaque,
+                    "grupo_surtido": grupo_u,
+                    "unidades_por_caja": unids_caja_u,
+                    "precio_unitario_normal_s": float(prod_mem_u["precio_uni_pen"]) if prod_mem_u else precio_unitario,
+                    "precio_unitario_normal_d": float(prod_mem_u["precio_uni_usd"]) if prod_mem_u else precio_unitario,
+                    "precio_caja_s": float(prod_mem_u.get("precio_caja_s", prod_mem_u.get("precio_caja_pen", 0.0))) if prod_mem_u else 0.0,
+                    "precio_caja_d": float(prod_mem_u.get("precio_caja_d", prod_mem_u.get("precio_caja_usd", 0.0))) if prod_mem_u else 0.0,
+                    "surtido_aplicado": False,
+                    "moneda_origen": moneda_u,
+                    "convertido_por_tc": conv_tc_surt,
+                    "tc_aplicado": tc_aplicado_u,
+                    "precio_base_usd": p_emp_base_usd,
+                    "subtotal_editado_manual": False,
+                    "lbl_badge_tc": lbl_badge_tc_u
+                },
+                cells=[
+                    ft.DataCell(ft.Container(content=ft.Text(id_formateado_u), width=30)),
+                    ft.DataCell(ft.Container(content=contenido_desc_u, width=175)),
+                    ft.DataCell(ft.Text(str(unico["pres"]))),
+                    ft.DataCell(ft.Text(etiqueta_tipo)),
+                    ft.DataCell(ft.Text(str(cant_combos))),
+                    ft.DataCell(ctrl_pu_u),
+                    ft.DataCell(inp_sub_pen_u),
+                    ft.DataCell(inp_sub_usd_u)
+                ]
+            )
+            inp_sub_pen_u.data = nueva_fila_u
+            inp_sub_usd_u.data = nueva_fila_u
+
+            btn_menos_u = ft.IconButton(icon=ft.icons.REMOVE_CIRCLE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.ORANGE_800, tooltip="Restar 1", data=nueva_fila_u, on_click=lambda ev: self.cambiar_cant_carrito(ev.control.data, -1))
+            btn_mas_u = ft.IconButton(icon=ft.icons.ADD_CIRCLE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.GREEN_800, tooltip="Sumar 1", data=nueva_fila_u, on_click=lambda ev: self.cambiar_cant_carrito(ev.control.data, 1))
+            btn_eliminar_u = ft.IconButton(icon=ft.icons.DELETE_OUTLINE, icon_size=16, width=26, height=26, style=ft.ButtonStyle(padding=0), icon_color=ft.colors.RED_600, tooltip="Eliminar", data=nueva_fila_u, on_click=lambda ev: self.eliminar_fila(ev.control.data))
+            nueva_fila_u.cells.append(ft.DataCell(ft.Row([btn_menos_u, btn_mas_u, btn_eliminar_u], spacing=2)))
+            self.tabla_carrito.rows.append(nueva_fila_u)
+
+            self.switch_armar_mix.value = False
+            self.recalcular_surtidos(actualizar_pagina=False)
+            self.page.close(self.dialogo_surtidor)
+            self.page.update()
+            return
+
         batch_id = secrets.token_hex(6)
 
         acum_pen = 0.0
@@ -3070,8 +3189,10 @@ class PosView(ft.Container):
             nueva_fila.cells.append(ft.DataCell(btn_eliminar))
             self.tabla_carrito.rows.append(nueva_fila)
 
+        self.switch_armar_mix.value = False
         self.actualizar_totales(actualizar_pagina=False)
         self.page.close(self.dialogo_surtidor)
+        self.page.update()
 
     # --- LÓGICA DE COBRO Y MÉTODOS DE PAGO ---
     def cambiar_moneda_cobro(self, e):
