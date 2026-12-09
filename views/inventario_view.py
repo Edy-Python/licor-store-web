@@ -1,3 +1,4 @@
+import logging
 import os
 import secrets
 import flet as ft
@@ -5,6 +6,8 @@ import pandas as pd
 from database import obtener_cursor
 from time_service import ahora_local
 from .pos_view import DataManager
+
+logger = logging.getLogger("likio.inventario")
 
 
 class InventarioView(ft.Container):
@@ -107,8 +110,9 @@ class InventarioView(ft.Container):
     def _cargar_categorias_bd(self, forzar_bd: bool = True):
         """Sincroniza self.opciones_cat con la tabla `categorias` y el caché en memoria."""
         try:
-            if not forzar_bd and DataManager.categorias:
-                cats_limpias = [str(c).strip().upper() for c in DataManager.categorias if str(c).strip()]
+            categorias_mem = DataManager.obtener_categorias()
+            if not forzar_bd and categorias_mem:
+                cats_limpias = [str(c).strip().upper() for c in categorias_mem if str(c).strip()]
             else:
                 with obtener_cursor(commit=True) as cursor:
                     cursor.execute("SELECT nombre FROM categorias ORDER BY nombre ASC")
@@ -131,7 +135,7 @@ class InventarioView(ft.Container):
 
             if cats_limpias:
                 self.opciones_cat = cats_limpias
-                DataManager.categorias = list(cats_limpias)
+                DataManager.establecer_categorias(cats_limpias)
 
             if hasattr(self, "filtro_cat_inv"):
                 val_actual_filtro = self.filtro_cat_inv.value
@@ -208,10 +212,11 @@ class InventarioView(ft.Container):
                 self._construir_selector_almacenes_ui()
                 return
 
-            if not forzar_bd and len(DataManager.almacenes) >= 2:
+            almacenes_mem = DataManager.obtener_almacenes()
+            if not forzar_bd and len(almacenes_mem) >= 2:
                 almacenes = [
                     (a["id"], a["nombre"], a["direccion"], a["tipo"])
-                    for a in DataManager.almacenes
+                    for a in almacenes_mem
                 ]
             else:
                 with obtener_cursor(commit=True) as cursor:
@@ -245,10 +250,10 @@ class InventarioView(ft.Container):
                         almacenes = cursor.fetchall()
 
             self.lista_almacenes = almacenes[:3]
-            DataManager.almacenes = [
+            DataManager.establecer_almacenes([
                 {"id": int(a[0]), "nombre": str(a[1] or ""), "direccion": str(a[2] or ""), "tipo": str(a[3] or "")}
                 for a in self.lista_almacenes
-            ]
+            ])
             self._almacenes_inicializados = True
 
             id_prin = None
@@ -393,11 +398,11 @@ class InventarioView(ft.Container):
             except Exception as ex:
                 print(f"Aviso calculando desglose de traslados: {ex}")
 
-        almacenes_activos = self.lista_almacenes[:3]
+        almacenes_activos = list(self.lista_almacenes[:3])
         self.mapa_stock_sedes = {}
         self.catalogo_busqueda_traslado = []
 
-        for prod in DataManager.productos:
+        for prod in DataManager.obtener_productos():
             id_p = prod["id_producto"]
             stock_total = max(0, int(prod["stock"]))
             por_almacen = {}
@@ -568,9 +573,9 @@ class InventarioView(ft.Container):
         """
         try:
             self._asegurar_almacenes_base(forzar_bd=recargar_bd)
-            if recargar_bd or not DataManager.productos:
+            if recargar_bd or not DataManager.obtener_productos():
                 DataManager.recargar_productos()
-            if recargar_bd or not DataManager.categorias:
+            if recargar_bd or not DataManager.obtener_categorias():
                 self._cargar_categorias_bd(forzar_bd=True)
             else:
                 self._cargar_categorias_bd(forzar_bd=False)
@@ -603,9 +608,9 @@ class InventarioView(ft.Container):
         es_vista_global = (self.almacen_vista_actual == "GLOBAL")
         id_alm_filtro = int(self.almacen_vista_actual) if not es_vista_global and str(self.almacen_vista_actual).isdigit() else None
 
-        # Filtrar lista en memoria (100 % del catálogo)
+        # Filtrar lista en memoria sobre copia superficial sincronizada (100 % del catálogo)
         productos_filtrados = []
-        for p in DataManager.productos:
+        for p in DataManager.obtener_productos():
             if cat and cat not in ("TODAS", "SOLO STOCK BAJO (<= 10)"):
                 if p["categoria"].upper() != cat.upper():
                     continue
@@ -1196,6 +1201,68 @@ class InventarioView(ft.Container):
             f"📦 Productos en lista: {len(self.carrito_traslado)}  |  Total Unidades a Enviar: {total_uds} uds"
         )
 
+    def _calcular_stock_origen_bd(self, cursor, id_prod: int, stock_actual: int, id_origen: int) -> tuple[int, str]:
+        """
+        Calcula el stock real disponible de un producto en la sede de origen directamente desde MySQL
+        (usando el productos.stock bloqueado con FOR UPDATE y los movimientos reales de la tabla traslados).
+        """
+        almacenes_activos = list(self.lista_almacenes[:3])
+        if not almacenes_activos:
+            cursor.execute("SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC LIMIT 3")
+            almacenes_activos = cursor.fetchall()
+
+        cursor.execute(
+            """SELECT id_almacen_origen, id_almacen_destino, UPPER(TRIM(estado)) AS est_norm, COALESCE(SUM(cantidad), 0)
+               FROM traslados
+               WHERE id_producto = %s
+               GROUP BY id_almacen_origen, id_almacen_destino, UPPER(TRIM(estado))""",
+            (id_prod,)
+        )
+        recibidos_por_alm: dict[int, int] = {}
+        salidos_por_alm: dict[int, int] = {}
+        for id_orig_t, id_dest_t, est_up, suma_cant in cursor.fetchall():
+            id_o = int(id_orig_t or 0)
+            id_d = int(id_dest_t or 0)
+            cant_val = int(suma_cant or 0)
+            est_txt = str(est_up or "")
+            if est_txt == "RECIBIDO":
+                recibidos_por_alm[id_d] = recibidos_por_alm.get(id_d, 0) + cant_val
+            if est_txt in ("EN TRANSITO", "RECIBIDO", "EXTRAVIADO", "NO LLEGO", "NO LLEGÓ"):
+                salidos_por_alm[id_o] = salidos_por_alm.get(id_o, 0) + cant_val
+
+        stock_total = max(0, int(stock_actual or 0))
+        restante = stock_total
+        suma_secundarios = 0
+        stock_por_almacen: dict[int, int] = {}
+        nombre_por_almacen: dict[int, str] = {}
+
+        for a in almacenes_activos:
+            id_a = int(a[0])
+            nombre_por_almacen[id_a] = str(a[1] or f"Almacén #{id_a}")
+            if id_a == self.id_almacen_principal:
+                continue
+            rec = recibidos_por_alm.get(id_a, 0)
+            sal = salidos_por_alm.get(id_a, 0)
+            neto_a = max(0, rec - sal)
+            st_a = min(restante, neto_a)
+            restante = max(0, restante - st_a)
+            suma_secundarios += st_a
+            stock_por_almacen[id_a] = st_a
+
+        stock_principal = max(0, stock_total - suma_secundarios)
+        stock_por_almacen[self.id_almacen_principal] = stock_principal
+        if self.id_almacen_principal not in nombre_por_almacen:
+            nombre_por_almacen[self.id_almacen_principal] = "Almacén Principal"
+
+        if id_origen in stock_por_almacen:
+            return stock_por_almacen[id_origen], nombre_por_almacen.get(id_origen, "Almacén de Origen")
+
+        cursor.execute("SELECT nombre FROM almacenes WHERE id = %s", (id_origen,))
+        fila_alm = cursor.fetchone()
+        nom_origen_bd = str(fila_alm[0]) if (fila_alm and fila_alm[0]) else "Almacén de Origen"
+        neto_origen = max(0, recibidos_por_alm.get(id_origen, 0) - salidos_por_alm.get(id_origen, 0))
+        return min(stock_principal, neto_origen), nom_origen_bd
+
     def enviar_traslado(self, e):
         if not self.carrito_traslado:
             if self.producto_traslado_sel:
@@ -1222,8 +1289,9 @@ class InventarioView(ft.Container):
 
         try:
             total_unidades_lote = 0
+            items_envio = sorted(list(self.carrito_traslado), key=lambda it: int(it["id_producto"]))
             with obtener_cursor(commit=True) as cursor:
-                for item in self.carrito_traslado:
+                for item in items_envio:
                     id_prod = int(item["id_producto"])
                     cantidad = int(item["cantidad"])
                     total_unidades_lote += cantidad
@@ -1237,15 +1305,9 @@ class InventarioView(ft.Container):
                         raise ValueError(f"El producto ID #{id_prod} no existe.")
 
                     nom_prod, stock_actual = prod_row[0], int(prod_row[1] or 0)
-                    desglose = self.mapa_stock_sedes.get(id_prod, {})
-                    por_almacen = desglose.get("por_almacen", {})
-
-                    if id_origen in por_almacen:
-                        disp_origen = int(por_almacen[id_origen]["stock"])
-                        nombre_origen_val = por_almacen[id_origen]["nombre"]
-                    else:
-                        disp_origen = stock_actual
-                        nombre_origen_val = "Almacén de Origen"
+                    disp_origen, nombre_origen_val = self._calcular_stock_origen_bd(
+                        cursor, id_prod, stock_actual, id_origen
+                    )
 
                     if disp_origen < cantidad or stock_actual < cantidad:
                         raise ValueError(
@@ -1269,10 +1331,10 @@ class InventarioView(ft.Container):
                     """INSERT INTO traslados_cabecera
                        (codigo_lote, id_almacen_origen, id_almacen_destino, total_items, total_unidades, estado, observaciones, fecha_salida)
                        VALUES (%s, %s, %s, %s, %s, 'EN TRANSITO', %s, %s)""",
-                    (codigo_lote, id_origen, id_destino, len(self.carrito_traslado), total_unidades_lote, obs_lote, dt_salida)
+                    (codigo_lote, id_origen, id_destino, len(items_envio), total_unidades_lote, obs_lote, dt_salida)
                 )
 
-            cant_enviados = len(self.carrito_traslado)
+            cant_enviados = len(items_envio)
             self.carrito_traslado = []
             self.input_obs_traslado.value = ""
             self.dialogo_traslado.open = False
@@ -1286,7 +1348,7 @@ class InventarioView(ft.Container):
         except ValueError as ve:
             self.mostrar_mensaje(str(ve), ft.colors.RED, actualizar=False)
         except Exception as ex:
-            print(f"Error enviando traslado masivo: {ex}")
+            logger.exception("Error enviando traslado masivo: %s", ex)
             self.mostrar_mensaje(f"❌ Error de base de datos: {ex}", ft.colors.RED, actualizar=False)
         finally:
             self.btn_confirmar_envio_traslado.disabled = False
@@ -1448,7 +1510,7 @@ class InventarioView(ft.Container):
 
     # --- KARDEX Y VISUALIZADOR (LECTURA DESDE MEMORIA + EMPAQUES DINÁMICOS) ---
     def abrir_visualizador(self, id_prod):
-        prod = DataManager.productos_por_id.get(int(id_prod))
+        prod = DataManager.obtener_producto_por_id(int(id_prod))
         if not prod:
             return
 
@@ -1541,7 +1603,7 @@ class InventarioView(ft.Container):
 
     def abrir_kardex(self, id_prod, nombre_prod):
         try:
-            prod_mem = DataManager.productos_por_id.get(int(id_prod), {})
+            prod_mem = DataManager.obtener_producto_por_id(int(id_prod), {})
             mapa_unids_emp = {"Unidad": 1, "Empaque": 1}
             for pe in prod_mem.get("empaques", []):
                 nom_pe = pe["nombre_empaque"]
@@ -1654,10 +1716,10 @@ class InventarioView(ft.Container):
 
     # --- EDICIÓN Y ELIMINACIÓN (CON PANEL COMPACTO DE EMPAQUES ADICIONALES) ---
     def abrir_edicion(self, id_prod):
-        prod = DataManager.productos_por_id.get(int(id_prod))
+        prod = DataManager.obtener_producto_por_id(int(id_prod))
         if not prod:
             DataManager.recargar_productos()
-            prod = DataManager.productos_por_id.get(int(id_prod))
+            prod = DataManager.obtener_producto_por_id(int(id_prod))
             if not prod:
                 return
 
@@ -1836,7 +1898,7 @@ class InventarioView(ft.Container):
 
         def _obtener_costos_unitarios_ed() -> tuple[float, float, float, int]:
             tc_ed = float(getattr(DataManager, "tc_actual", 3.75) or 3.75)
-            prod_ref = DataManager.productos_por_id.get(int(id_prod), prod)
+            prod_ref = DataManager.obtener_producto_por_id(int(id_prod), prod)
             unids_caja_ref = max(1, int(prod_ref.get("unidades_por_caja", 1) or 1))
             cu_s = _flt_ed(ic_u_pen.value)
             cu_d = _flt_ed(ic_u_usd.value)
@@ -1878,7 +1940,7 @@ class InventarioView(ft.Container):
 
         def renderizar_empaques_ed():
             lista_empaques_ed_ui.controls.clear()
-            prod_actual = DataManager.productos_por_id.get(int(id_prod), {})
+            prod_actual = DataManager.obtener_producto_por_id(int(id_prod), {})
             empaques_act = prod_actual.get("empaques", [])
             if not empaques_act:
                 lista_empaques_ed_ui.controls.append(
@@ -2180,6 +2242,12 @@ class InventarioView(ft.Container):
         try:
             df = pd.read_excel(e.files[0].path)
             df.columns = [str(c).strip().lower() for c in df.columns]
+            columnas_presentes = set(df.columns)
+
+            tiene_col_cc_pen = "costo_caja_pen" in columnas_presentes
+            tiene_col_cc_usd = "costo_caja_usd" in columnas_presentes
+            tiene_col_cod_prod = "codigo_producto" in columnas_presentes
+            tiene_col_cod_barras = "codigo_barras" in columnas_presentes
 
             def to_float(val):
                 try:
@@ -2188,7 +2256,44 @@ class InventarioView(ft.Container):
                 except (ValueError, TypeError):
                     return 0.0
 
+            def limpiar_codigo(val) -> str:
+                if val is None or pd.isna(val):
+                    return ""
+                if isinstance(val, int):
+                    return str(val).strip()
+                if isinstance(val, float):
+                    return str(int(val)).strip() if val.is_integer() else str(val).strip()
+                s = str(val).strip()
+                if s.lower() == "nan":
+                    return ""
+                if s.endswith(".0") and s[:-2].isdigit():
+                    return s[:-2]
+                return s
+
             with obtener_cursor(commit=True) as cursor:
+                cursor.execute("""
+                    SELECT id_producto, nombre, presentacion,
+                           COALESCE(costo_caja_pen, 0), COALESCE(costo_caja_usd, 0),
+                           COALESCE(codigo_producto, ''), COALESCE(codigo_barras, '')
+                    FROM productos
+                """)
+                productos_existentes = {}
+                for row_p in cursor.fetchall():
+                    clave_p = (
+                        str(row_p[1] or "").strip().lower(),
+                        str(row_p[2] or "UNIDAD").strip().lower()
+                    )
+                    productos_existentes[clave_p] = (
+                        int(row_p[0]),
+                        float(row_p[3] or 0.0),
+                        float(row_p[4] or 0.0),
+                        str(row_p[5] or "").strip(),
+                        str(row_p[6] or "").strip(),
+                    )
+
+                cursor.execute("SELECT COALESCE(MAX(orden), 0) FROM productos")
+                siguiente_orden = int(cursor.fetchone()[0] or 0)
+
                 for _, fila in df.iterrows():
                     nombre = str(fila.get("nombre", "")).strip()
                     if not nombre or nombre.lower() == "nan":
@@ -2202,12 +2307,10 @@ class InventarioView(ft.Container):
                     grupo = str(fila.get("grupo_surtido", "")).strip().upper()
                     if grupo.lower() == "nan":
                         grupo = ""
-                    cod_barras = str(fila.get("codigo_barras", "")).strip()
-                    if cod_barras.lower() == "nan":
-                        cod_barras = ""
 
                     try:
-                        st = int(fila.get("stock", 0))
+                        val_st = fila.get("stock", 0)
+                        st = 0 if pd.isna(val_st) else int(float(val_st))
                     except (ValueError, TypeError):
                         st = 0
 
@@ -2218,30 +2321,57 @@ class InventarioView(ft.Container):
                     p_caja_pen = to_float(fila.get("precio_caja_pen", 0))
                     p_caja_usd = to_float(fila.get("precio_caja_usd", 0))
 
-                    cursor.execute("SELECT id_producto FROM productos WHERE nombre = %s AND presentacion = %s", (nombre, pres))
-                    existente = cursor.fetchone()
+                    clave_busqueda = (nombre.lower(), pres.lower())
+                    existente = productos_existentes.get(clave_busqueda)
                     if existente:
+                        id_exist, prev_cc_pen, prev_cc_usd, prev_cod_prod, prev_cod_barras = existente
+                        c_caja_pen = to_float(fila.get("costo_caja_pen", 0)) if tiene_col_cc_pen else prev_cc_pen
+                        c_caja_usd = to_float(fila.get("costo_caja_usd", 0)) if tiene_col_cc_usd else prev_cc_usd
+                        cod_prod = limpiar_codigo(fila.get("codigo_producto", "")) if tiene_col_cod_prod else prev_cod_prod
+                        cod_barras = limpiar_codigo(fila.get("codigo_barras", "")) if tiene_col_cod_barras else prev_cod_barras
+
                         cursor.execute("""
                             UPDATE productos SET stock = %s, categoria = %s, grupo_surtido = %s,
+                                   codigo_barras = %s, codigo_producto = %s,
                                    costo_uni_pen = %s, costo_uni_usd = %s,
+                                   costo_caja_pen = %s, costo_caja_usd = %s,
                                    precio_uni_pen = %s, precio_uni_usd = %s,
                                    precio_caja_pen = %s, precio_caja_usd = %s
                             WHERE id_producto = %s
-                        """, (st, cat, grupo, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_caja_usd, existente[0]))
+                        """, (
+                            st, cat, grupo, cod_barras, cod_prod,
+                            c_u_pen, c_u_usd, c_caja_pen, c_caja_usd,
+                            p_u_pen, p_u_usd, p_caja_pen, p_caja_usd,
+                            id_exist
+                        ))
+                        productos_existentes[clave_busqueda] = (id_exist, c_caja_pen, c_caja_usd, cod_prod, cod_barras)
                     else:
-                        cursor.execute("SELECT COALESCE(MAX(orden), 0) + 1 FROM productos")
-                        siguiente_orden = cursor.fetchone()[0]
+                        siguiente_orden += 1
+                        c_caja_pen = to_float(fila.get("costo_caja_pen", 0)) if tiene_col_cc_pen else 0.0
+                        c_caja_usd = to_float(fila.get("costo_caja_usd", 0)) if tiene_col_cc_usd else 0.0
+                        cod_prod = limpiar_codigo(fila.get("codigo_producto", "")) if tiene_col_cod_prod else ""
+                        cod_barras = limpiar_codigo(fila.get("codigo_barras", "")) if tiene_col_cod_barras else ""
+
                         cursor.execute("""
-                            INSERT INTO productos (nombre, presentacion, categoria, grupo_surtido, stock, codigo_barras, orden,
-                                                   costo_uni_pen, costo_uni_usd, precio_uni_pen, precio_uni_usd,
-                                                   precio_caja_pen, precio_caja_usd)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        """, (nombre, pres, cat, grupo, st, cod_barras, siguiente_orden, c_u_pen, c_u_usd, p_u_pen, p_u_usd, p_caja_pen, p_caja_usd))
+                            INSERT INTO productos (nombre, presentacion, categoria, grupo_surtido, stock,
+                                                   codigo_barras, codigo_producto, orden,
+                                                   costo_uni_pen, costo_uni_usd, costo_caja_pen, costo_caja_usd,
+                                                   precio_uni_pen, precio_uni_usd, precio_caja_pen, precio_caja_usd)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """, (
+                            nombre, pres, cat, grupo, st,
+                            cod_barras, cod_prod, siguiente_orden,
+                            c_u_pen, c_u_usd, c_caja_pen, c_caja_usd,
+                            p_u_pen, p_u_usd, p_caja_pen, p_caja_usd
+                        ))
+                        nuevo_id_p = int(cursor.lastrowid or 0)
+                        productos_existentes[clave_busqueda] = (nuevo_id_p, c_caja_pen, c_caja_usd, cod_prod, cod_barras)
 
             self._notificar_actualizacion_cache_pos()
             self.cargar_datos_inventario(recargar_bd=True)
             self.mostrar_mensaje("✅ Excel procesado e inventario actualizado.", ft.colors.GREEN)
         except Exception as ex:
+            logger.exception("Error procesando importación Excel de inventario: %s", ex)
             self.mostrar_mensaje(f"❌ Error Excel: {ex}", ft.colors.RED)
 
     def exportar_excel(self, e):
@@ -2249,6 +2379,8 @@ class InventarioView(ft.Container):
             with obtener_cursor() as cursor:
                 cursor.execute("""
                     SELECT id_producto, nombre, presentacion, categoria, grupo_surtido, stock,
+                           COALESCE(codigo_barras, '') AS codigo_barras,
+                           COALESCE(codigo_producto, '') AS codigo_producto,
                            costo_uni_pen, costo_uni_usd, costo_caja_pen, costo_caja_usd,
                            precio_uni_pen, precio_uni_usd, precio_caja_pen, precio_caja_usd
                     FROM productos
@@ -2263,6 +2395,7 @@ class InventarioView(ft.Container):
             df.to_excel(ruta, index=False)
             self.page.launch_url(f"/{nombre_archivo}", web_window_name="_blank")
         except Exception as ex:
+            logger.exception("Error exportando inventario a Excel: %s", ex)
             self.mostrar_mensaje(f"❌ Error: {ex}", ft.colors.RED)
 
     # --- UI PRINCIPAL ---

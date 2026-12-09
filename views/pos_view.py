@@ -1,4 +1,5 @@
 import datetime
+import logging
 import secrets
 import threading
 import flet as ft
@@ -6,6 +7,8 @@ from num2words import num2words
 from database import obtener_cursor
 from pdf_generator import exportar_ticket_pdf, exportar_proforma_pdf, monto_a_letras_moneda
 from time_service import ahora_local, fecha_local
+
+logger = logging.getLogger("likio.pos")
 
 DIAS_ALERTA_VENCIMIENTO = 7
 
@@ -26,10 +29,59 @@ class DataManager:
     alertas_vencimiento: list[dict] = []
     nombre_negocio: str = "LIKIO STORE"
     tc_actual: float = 3.750
+    _lock = threading.RLock()
     _timer_tc: threading.Timer | None = None
     _lock_tc = threading.Lock()
     _tc_pendiente_bd: float | None = None
     _inicializado: bool = False
+
+    @classmethod
+    def obtener_productos(cls) -> list[dict]:
+        """Retorna una copia superficial thread-safe de la lista de productos."""
+        with cls._lock:
+            return list(cls.productos)
+
+    @classmethod
+    def obtener_producto_por_id(cls, id_producto: int, default=None):
+        """Obtiene un producto por ID de forma sincronizada."""
+        with cls._lock:
+            return cls.productos_por_id.get(int(id_producto), default)
+
+    @classmethod
+    def obtener_categorias(cls) -> list[str]:
+        """Retorna una copia superficial thread-safe de las categorías."""
+        with cls._lock:
+            return list(cls.categorias)
+
+    @classmethod
+    def establecer_categorias(cls, nuevas_categorias: list[str]):
+        """Actualiza de forma sincronizada la lista de categorías con una copia superficial."""
+        with cls._lock:
+            cls.categorias = list(nuevas_categorias or [])
+
+    @classmethod
+    def obtener_clientes(cls) -> list[dict]:
+        """Retorna una copia superficial thread-safe del padrón de clientes."""
+        with cls._lock:
+            return list(cls.clientes)
+
+    @classmethod
+    def obtener_almacenes(cls) -> list[dict]:
+        """Retorna una copia superficial thread-safe de la lista de almacenes."""
+        with cls._lock:
+            return list(cls.almacenes)
+
+    @classmethod
+    def establecer_almacenes(cls, nuevos_almacenes: list[dict]):
+        """Actualiza de forma sincronizada la lista de almacenes con una copia superficial."""
+        with cls._lock:
+            cls.almacenes = list(nuevos_almacenes or [])
+
+    @classmethod
+    def obtener_alertas_vencimiento(cls) -> list[dict]:
+        """Retorna una copia superficial thread-safe de las alertas de vencimiento."""
+        with cls._lock:
+            return list(cls.alertas_vencimiento)
 
     @classmethod
     def inicializar_esquemas(cls):
@@ -94,7 +146,9 @@ class DataManager:
     @classmethod
     def cargar_todo(cls, forzar: bool = False):
         """Carga en memoria todas las entidades maestras al iniciar la aplicación."""
-        if cls._inicializado and not forzar:
+        with cls._lock:
+            ya_inicializado = cls._inicializado
+        if ya_inicializado and not forzar:
             cls.flush_tc_pendiente()
             cls.recargar_configuracion()
             return
@@ -105,7 +159,8 @@ class DataManager:
         cls.recargar_clientes()
         cls.recargar_almacenes()
         cls.recargar_alertas_vencimiento()
-        cls._inicializado = True
+        with cls._lock:
+            cls._inicializado = True
 
     @classmethod
     def formatear_tc(cls, valor=None) -> str:
@@ -216,17 +271,19 @@ class DataManager:
                     cursor.execute("SELECT nombre_negocio, tipo_cambio FROM configuracion ORDER BY id ASC LIMIT 1")
                     row = cursor.fetchone()
                     if row:
-                        if row[0] and str(row[0]).strip():
-                            cls.nombre_negocio = str(row[0]).strip().upper()
-                        if row[1] is not None:
-                            tc_db = cls.parsear_tc_valido(row[1])
-                            if tc_db is not None:
-                                cls.tc_actual = tc_db
+                        with cls._lock:
+                            if row[0] and str(row[0]).strip():
+                                cls.nombre_negocio = str(row[0]).strip().upper()
+                            if row[1] is not None:
+                                tc_db = cls.parsear_tc_valido(row[1])
+                                if tc_db is not None:
+                                    cls.tc_actual = tc_db
                 except Exception:
                     cursor.execute("SELECT nombre_negocio FROM configuracion ORDER BY id ASC LIMIT 1")
                     row = cursor.fetchone()
                     if row and row[0] and str(row[0]).strip():
-                        cls.nombre_negocio = str(row[0]).strip().upper()
+                        with cls._lock:
+                            cls.nombre_negocio = str(row[0]).strip().upper()
         except Exception:
             pass
 
@@ -494,21 +551,25 @@ class DataManager:
                         if m["unidades_por_caja"] <= 1:
                             m["unidades_por_caja"] = mapa_unids_lote.get(m["id_producto"], 12) or 12
 
-            cls.productos = lista
-            cls.productos_por_id = mapa_id
+            with cls._lock:
+                cls.productos = lista
+                cls.productos_por_id = mapa_id
             con_grupo = sum(1 for p in lista if p.get("grupo_surtido"))
             print(f"[DataManager] Caché cargado: {len(lista)} productos ({con_grupo} con grupo_surtido activo).")
         except Exception as ex:
-            print(f"[DataManager] Error recargando productos y empaques: {ex}")
+            logger.exception("[DataManager] Error recargando productos y empaques: %s", ex)
 
     @classmethod
     def actualizar_stock_memoria(cls, descuentos_por_id: dict[int, int]):
-        """Actualiza el stock en memoria tras una venta y reordena sin consultar MySQL."""
-        for id_p, desc in descuentos_por_id.items():
-            prod = cls.productos_por_id.get(id_p)
-            if prod is not None:
-                prod["stock"] = max(0, prod["stock"] - int(desc))
-        cls.productos.sort(key=lambda p: (not (p["stock"] > 0), p["orden"], p["_nombre_lower"]))
+        """Actualiza el stock en memoria tras una venta y reordena sobre copia sincronizada sin mutar listas en iteración."""
+        with cls._lock:
+            for id_p, desc in descuentos_por_id.items():
+                prod = cls.productos_por_id.get(id_p)
+                if prod is not None:
+                    prod["stock"] = max(0, prod["stock"] - int(desc))
+            productos_ordenados = list(cls.productos)
+            productos_ordenados.sort(key=lambda p: (not (p["stock"] > 0), p["orden"], p["_nombre_lower"]))
+            cls.productos = productos_ordenados
 
     @classmethod
     def recargar_categorias(cls):
@@ -517,9 +578,11 @@ class DataManager:
             with obtener_cursor() as cursor:
                 cursor.execute("SELECT nombre FROM categorias ORDER BY nombre ASC")
                 filas = cursor.fetchall()
-            cls.categorias = [str(r[0]).strip() for r in filas if r and r[0] and str(r[0]).strip()]
+            nuevas_categorias = [str(r[0]).strip() for r in filas if r and r[0] and str(r[0]).strip()]
+            with cls._lock:
+                cls.categorias = nuevas_categorias
         except Exception as ex:
-            print(f"[DataManager] Error recargando categorías: {ex}")
+            logger.exception("[DataManager] Error recargando categorías: %s", ex)
 
     @classmethod
     def recargar_clientes(cls):
@@ -615,9 +678,10 @@ class DataManager:
                         "_search_blob": f"{v_dni.lower()} {v_nom.lower()}"
                     })
 
-            cls.clientes = lista
+            with cls._lock:
+                cls.clientes = lista
         except Exception as ex:
-            print(f"[DataManager] Error recargando clientes: {ex}")
+            logger.exception("[DataManager] Error recargando clientes: %s", ex)
 
     @classmethod
     def recargar_almacenes(cls):
@@ -625,7 +689,7 @@ class DataManager:
         try:
             with obtener_cursor() as cursor:
                 cursor.execute("SELECT id, nombre, direccion, tipo FROM almacenes ORDER BY id ASC")
-                cls.almacenes = [
+                nuevos_almacenes = [
                     {
                         "id": int(r[0]),
                         "nombre": str(r[1] or "").strip(),
@@ -634,8 +698,11 @@ class DataManager:
                     }
                     for r in cursor.fetchall()
                 ]
+            with cls._lock:
+                cls.almacenes = nuevos_almacenes
         except Exception:
-            cls.almacenes = []
+            with cls._lock:
+                cls.almacenes = []
 
     @classmethod
     def recargar_alertas_vencimiento(cls):
@@ -648,11 +715,14 @@ class DataManager:
             with obtener_cursor() as cursor:
                 cursor.execute("""
                     SELECT v.id_venta, v.codigo_ticket, v.cliente_nombre, v.total_pen, v.total_usd, v.fecha_vencimiento,
-                           COALESCE((SELECT SUM(p.monto) FROM pagos_credito p WHERE p.id_venta = v.id_venta AND p.metodo_pago != 'Dólares'), 0) AS abonado_pen,
-                           COALESCE((SELECT SUM(p.monto) FROM pagos_credito p WHERE p.id_venta = v.id_venta AND p.metodo_pago = 'Dólares'), 0) AS abonado_usd
+                           COALESCE(SUM(CASE WHEN p.id_pago IS NOT NULL AND COALESCE(p.metodo_pago, '') != 'Dólares' THEN p.monto ELSE 0 END), 0) AS abonado_pen,
+                           COALESCE(SUM(CASE WHEN p.metodo_pago = 'Dólares' THEN p.monto ELSE 0 END), 0) AS abonado_usd
                     FROM ventas v
+                    LEFT JOIN pagos_credito p ON p.id_venta = v.id_venta
                     WHERE v.condicion_pago = 'Crédito'
-                      AND v.estado != 'Anulada'
+                      AND v.estado NOT IN ('Pagada', 'Anulada')
+                    GROUP BY v.id_venta, v.codigo_ticket, v.cliente_nombre,
+                             v.total_pen, v.total_usd, v.fecha_vencimiento
                     ORDER BY CASE WHEN v.fecha_vencimiento IS NULL THEN 1 ELSE 0 END, v.fecha_vencimiento ASC, v.id_venta DESC
                 """)
                 filas = cursor.fetchall()
@@ -729,20 +799,25 @@ class DataManager:
                     "saldo_texto": saldo_texto,
                     "texto": texto_alerta
                 })
-            cls.alertas_vencimiento = lista_alertas
+            with cls._lock:
+                cls.alertas_vencimiento = lista_alertas
         except Exception as ex:
-            print(f"[DataManager] Aviso recargando alertas de vencimiento: {ex}")
-            cls.alertas_vencimiento = []
+            logger.warning("[DataManager] Aviso recargando alertas de vencimiento: %s", ex)
+            with cls._lock:
+                cls.alertas_vencimiento = []
 
     @classmethod
     def buscar_productos(cls, busqueda: str = "", categoria: str = None, limite: int = 30) -> list[dict]:
-        """Filtra productos instantáneamente en memoria (Python puro, 0 consultas SQL)."""
+        """Filtra productos instantáneamente en memoria sobre una copia superficial sincronizada (0 consultas SQL)."""
         q = (busqueda or "").strip().lower()
         tokens = q.split() if q else []
         cat_filtro = categoria.strip() if categoria else None
 
+        with cls._lock:
+            productos_snapshot = list(cls.productos)
+
         resultados = []
-        for p in cls.productos:
+        for p in productos_snapshot:
             if cat_filtro and p["categoria"] != cat_filtro:
                 continue
             if tokens:
@@ -752,22 +827,24 @@ class DataManager:
             resultados.append(p)
             if len(resultados) >= limite:
                 break
-        return resultados
+        return list(resultados)
 
     @classmethod
     def obtener_producto_para_agregar(cls, busqueda: str) -> dict | None:
-        """Busca un producto en memoria por ID exacto, código de barras, SKU o nombre."""
+        """Busca un producto en memoria por ID exacto, código de barras, SKU o nombre de forma sincronizada."""
         q = (busqueda or "").strip()
         if not q:
             return None
         q_lower = q.lower()
 
-        if q.isdigit():
-            prod_id = cls.productos_por_id.get(int(q))
-            if prod_id:
-                return prod_id
+        with cls._lock:
+            if q.isdigit():
+                prod_id = cls.productos_por_id.get(int(q))
+                if prod_id:
+                    return prod_id
+            productos_snapshot = list(cls.productos)
 
-        for p in cls.productos:
+        for p in productos_snapshot:
             if (
                 p["_nombre_lower"] == q_lower
                 or (p["_cod_barras_lower"] and p["_cod_barras_lower"] == q_lower)
@@ -780,32 +857,39 @@ class DataManager:
 
     @classmethod
     def obtener_hermanos_surtido(cls, grupo_surtido: str) -> list[dict]:
-        """Retorna en memoria todos los productos que comparten el mismo grupo_surtido."""
+        """Retorna una nueva lista con todos los productos que comparten el mismo grupo_surtido."""
         if not grupo_surtido:
             return []
         g_norm = grupo_surtido.strip().upper()
-        return [p for p in cls.productos if (p.get("grupo_surtido") or "").strip().upper() == g_norm]
+        with cls._lock:
+            productos_snapshot = list(cls.productos)
+        return [p for p in productos_snapshot if (p.get("grupo_surtido") or "").strip().upper() == g_norm]
 
     @classmethod
     def obtener_grupos_surtido(cls) -> list[str]:
         """Retorna la lista ordenada de todos los nombres de grupo_surtido existentes en memoria."""
+        with cls._lock:
+            productos_snapshot = list(cls.productos)
         return sorted({
             p["grupo_surtido"].strip().upper()
-            for p in cls.productos
+            for p in productos_snapshot
             if p.get("grupo_surtido") and p["grupo_surtido"].strip()
         })
 
     @classmethod
     def buscar_clientes(cls, termino: str, limite: int = 8) -> list[dict]:
-        """Búsqueda multimodal instantánea en memoria por DNI/RUC, Nombre/Razón Social o Celular."""
+        """Búsqueda multimodal instantánea en memoria sobre copia superficial sincronizada."""
         q = (termino or "").strip().lower()
         if not q:
             return []
         tokens = q.split()
 
+        with cls._lock:
+            clientes_snapshot = list(cls.clientes)
+
         exactos = []
         parciales = []
-        for c in cls.clientes:
+        for c in clientes_snapshot:
             blob = c["_search_blob"]
             if not all(t in blob for t in tokens):
                 continue
@@ -816,7 +900,7 @@ class DataManager:
             if len(exactos) + len(parciales) >= limite * 2:
                 break
 
-        return (exactos + parciales)[:limite]
+        return list((exactos + parciales)[:limite])
 
 
 class PosView(ft.Container):
@@ -1350,7 +1434,7 @@ class PosView(ft.Container):
         """Renderiza desde memoria (0 SQL) el panel compacto de alertas de vencimiento en la esquina inferior derecha."""
         if not hasattr(self, "panel_alertas_vencimiento"):
             return
-        alertas = DataManager.alertas_vencimiento or []
+        alertas = DataManager.obtener_alertas_vencimiento()
         self.lista_alertas_vencimiento_ui.controls.clear()
         if not alertas:
             self.panel_alertas_vencimiento.visible = False
@@ -1537,7 +1621,7 @@ class PosView(ft.Container):
             meta = fila.data if (hasattr(fila, "data") and isinstance(fila.data, dict)) else {}
             if meta.get("nombre_empaque") == "Unidad" and int(meta.get("unidades_contenidas", 1)) == 1:
                 id_p = int(meta.get("id_producto", 0) or int(fila.cells[0].content.content.value))
-                prod = DataManager.productos_por_id.get(id_p)
+                prod = DataManager.obtener_producto_por_id(id_p)
                 grupo_raw = meta.get("grupo_surtido")
                 if grupo_raw is None and prod:
                     grupo_raw = prod.get("grupo_surtido")
@@ -1559,7 +1643,7 @@ class PosView(ft.Container):
                 continue
 
             id_p = int(meta.get("id_producto", 0) or int(fila.cells[0].content.content.value))
-            prod = DataManager.productos_por_id.get(id_p)
+            prod = DataManager.obtener_producto_por_id(id_p)
 
             try:
                 cant_fila = int(fila.cells[4].content.value)
@@ -2096,7 +2180,7 @@ class PosView(ft.Container):
 
     def _renderizar_botones_categorias(self):
         self.fila_categorias.controls.clear()
-        categorias_mem = DataManager.categorias
+        categorias_mem = DataManager.obtener_categorias()
         if categorias_mem:
             btn_todas = ft.OutlinedButton(
                 "TODAS",
@@ -2131,7 +2215,7 @@ class PosView(ft.Container):
         self._renderizar_botones_categorias()
         self._actualizar_panel_alertas_vencimiento(actualizar_pagina=False)
         if self.producto_pos_actual:
-            actualizado = DataManager.productos_por_id.get(self.producto_pos_actual["id_producto"])
+            actualizado = DataManager.obtener_producto_por_id(self.producto_pos_actual["id_producto"])
             self.producto_pos_actual = actualizado
             self._cargar_empaques_producto_pos(actualizado, conservar_seleccion=True, actualizar_pagina=False)
 
@@ -2352,7 +2436,7 @@ class PosView(ft.Container):
             factor_f = self._obtener_unidades_fila(fila)
 
             if delta > 0:
-                prod_mem = DataManager.productos_por_id.get(id_f)
+                prod_mem = DataManager.obtener_producto_por_id(id_f)
                 if prod_mem:
                     st_bd = prod_mem["stock"]
                     tot_en_carrito = sum(
@@ -2421,7 +2505,7 @@ class PosView(ft.Container):
 
         try:
             if self.producto_pos_actual and (not busqueda or self.producto_pos_actual["_nombre_lower"] == busqueda.lower()):
-                prod = DataManager.productos_por_id.get(self.producto_pos_actual["id_producto"], self.producto_pos_actual)
+                prod = DataManager.obtener_producto_por_id(self.producto_pos_actual["id_producto"], self.producto_pos_actual)
             else:
                 prod = DataManager.obtener_producto_para_agregar(busqueda)
 
@@ -2702,7 +2786,7 @@ class PosView(ft.Container):
         ultimo_idx = len(items_activos) - 1
 
         for idx, item in enumerate(items_activos):
-            prod_mem = DataManager.productos_por_id.get(int(item["id"]))
+            prod_mem = DataManager.obtener_producto_por_id(int(item["id"]))
             grupo_item = str(prod_mem.get("grupo_surtido") or "").strip().upper() if prod_mem else ""
             unids_c_item = max(1, int(prod_mem.get("unidades_por_caja", 1) or 1)) if prod_mem else 1
 
@@ -3119,7 +3203,7 @@ class PosView(ft.Container):
                     subtotal_fila = sub_pen if sub_pen > 0 else sub_usd
 
                     meta_r = row.data if (hasattr(row, "data") and isinstance(row.data, dict)) else {}
-                    prod_mem = DataManager.productos_por_id.get(id_prod)
+                    prod_mem = DataManager.obtener_producto_por_id(id_prod)
                     nom_p = str(meta_r.get("nombre_producto") or (prod_mem["nombre"] if prod_mem else f"Prod {id_prod}"))
 
                     if sub_pen > 0 and sub_usd <= 0 and prod_mem:

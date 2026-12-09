@@ -1110,15 +1110,21 @@ class CajasView(ft.Container):
                 cursor.execute("""
                     SELECT v.id_venta, v.codigo_ticket, v.fecha_emision, v.cliente_nombre, v.cliente_dni,
                            v.total_pen, v.estado,
-                           COALESCE((SELECT SUM(p.monto) FROM pagos_credito p WHERE p.id_venta = v.id_venta AND p.metodo_pago != 'Dólares'), 0) AS abonado_pen,
-                           COALESCE((SELECT SUM(p.monto) FROM pagos_credito p WHERE p.id_venta = v.id_venta AND p.metodo_pago = 'Dólares'), 0) AS abonado_usd,
+                           COALESCE(SUM(CASE WHEN p.id_pago IS NOT NULL AND COALESCE(p.metodo_pago, '') != 'Dólares' THEN p.monto ELSE 0 END), 0) AS abonado_pen,
+                           COALESCE(SUM(CASE WHEN p.metodo_pago = 'Dólares' THEN p.monto ELSE 0 END), 0) AS abonado_usd,
                            COALESCE(v.total_usd, 0),
                            v.fecha_vencimiento,
                            COALESCE(v.garantia_adelanto, 0),
                            COALESCE(v.garantia_moneda, 'PEN'),
                            COALESCE(v.garantia_estado, 'NINGUNA')
                     FROM ventas v
-                    WHERE v.condicion_pago = 'Crédito' AND v.estado != 'Anulada'
+                    LEFT JOIN pagos_credito p ON p.id_venta = v.id_venta
+                    WHERE v.condicion_pago = 'Crédito'
+                      AND v.estado NOT IN ('Pagada', 'Anulada')
+                    GROUP BY v.id_venta, v.codigo_ticket, v.fecha_emision, v.hora_emision,
+                             v.cliente_nombre, v.cliente_dni, v.total_pen, v.estado,
+                             v.total_usd, v.fecha_vencimiento, v.garantia_adelanto,
+                             v.garantia_moneda, v.garantia_estado
                     ORDER BY v.fecha_emision DESC, v.hora_emision DESC
                 """)
                 filas = cursor.fetchall()

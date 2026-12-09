@@ -403,13 +403,20 @@ def inicializar_tablas():
                 cursor.execute("SELECT COUNT(*) FROM productos WHERE orden = 0")
                 if cursor.fetchone()[0] > 0:
                     cursor.execute("SELECT COALESCE(MAX(orden), 0) FROM productos")
-                    max_ord = cursor.fetchone()[0]
-                    cursor.execute("SELECT id_producto FROM productos WHERE orden = 0 ORDER BY id_producto ASC")
-                    for (id_p,) in cursor.fetchall():
-                        max_ord += 1
-                        cursor.execute("UPDATE productos SET orden = %s WHERE id_producto = %s", (max_ord, id_p))
-            except Exception:
-                pass
+                    max_ord = int(cursor.fetchone()[0] or 0)
+                    cursor.execute(
+                        """UPDATE productos p
+                           JOIN (
+                               SELECT id_producto,
+                                      ROW_NUMBER() OVER (ORDER BY id_producto ASC) AS rn
+                               FROM productos
+                               WHERE orden = 0
+                           ) seq ON p.id_producto = seq.id_producto
+                           SET p.orden = %s + seq.rn""",
+                        (max_ord,)
+                    )
+            except Exception as ex_ord:
+                logger.warning("[AVISO] No se pudo normalizar productos con orden = 0: %s", ex_ord)
 
             # 6. TABLA: PRODUCTO_EMPAQUES (Empaques Dinámicos Personalizados)
             cursor.execute("""
@@ -556,7 +563,8 @@ def inicializar_tablas():
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_ventas_fecha (fecha_emision),
                     INDEX idx_ventas_ticket (codigo_ticket),
-                    INDEX idx_ventas_estado (estado)
+                    INDEX idx_ventas_estado (estado),
+                    INDEX idx_ventas_credito_estado (condicion_pago, estado, fecha_emision)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             for sql_fk_drop in (
@@ -614,6 +622,26 @@ def inicializar_tablas():
                 logger.warning(
                     "[AVISO] No se pudo verificar/crear índice UNIQUE en ventas(codigo_ticket): %s",
                     ex_idx_ticket
+                )
+
+            # Índice compuesto idempotente sobre ventas(condicion_pago, estado, fecha_emision)
+            try:
+                cursor.execute(
+                    """SELECT 1
+                       FROM information_schema.STATISTICS
+                       WHERE TABLE_SCHEMA = DATABASE()
+                         AND TABLE_NAME = 'ventas'
+                         AND INDEX_NAME = 'idx_ventas_credito_estado'
+                       LIMIT 1"""
+                )
+                if not cursor.fetchone():
+                    cursor.execute(
+                        "ALTER TABLE ventas ADD INDEX idx_ventas_credito_estado (condicion_pago, estado, fecha_emision)"
+                    )
+            except Exception as ex_idx_cred:
+                logger.warning(
+                    "[AVISO] No se pudo verificar/crear idx_ventas_credito_estado: %s",
+                    ex_idx_cred
                 )
 
             # 10. TABLA: DETALLES_VENTA (Ítems Vendidos con Llaves Foráneas)
@@ -707,9 +735,29 @@ def inicializar_tablas():
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY (id_venta) REFERENCES ventas(id_venta) ON DELETE CASCADE,
                     INDEX idx_pagos_venta (id_venta),
-                    INDEX idx_pagos_fecha (fecha)
+                    INDEX idx_pagos_fecha (fecha),
+                    INDEX idx_pagos_credito_venta (id_venta, metodo_pago)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            # Índice compuesto idempotente sobre pagos_credito(id_venta, metodo_pago)
+            try:
+                cursor.execute(
+                    """SELECT 1
+                       FROM information_schema.STATISTICS
+                       WHERE TABLE_SCHEMA = DATABASE()
+                         AND TABLE_NAME = 'pagos_credito'
+                         AND INDEX_NAME = 'idx_pagos_credito_venta'
+                       LIMIT 1"""
+                )
+                if not cursor.fetchone():
+                    cursor.execute(
+                        "ALTER TABLE pagos_credito ADD INDEX idx_pagos_credito_venta (id_venta, metodo_pago)"
+                    )
+            except Exception as ex_idx_pagos:
+                logger.warning(
+                    "[AVISO] No se pudo verificar/crear idx_pagos_credito_venta: %s",
+                    ex_idx_pagos
+                )
 
             # 14. TABLA: CIERRES_CAJA (Arqueos y Cuadres Diarios)
             cursor.execute("""

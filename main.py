@@ -13,6 +13,17 @@ try:
 except ImportError:
     pass
 
+# Configuración única de logging estructurado al arranque del servidor (consola / Railway)
+logging.basicConfig(
+    level=getattr(logging, (os.getenv("LOG_LEVEL") or "INFO").strip().upper(), logging.INFO),
+    format="%(asctime)s | %(levelname)-8s | %(name)s (%(module)s:%(lineno)d) | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logging.getLogger("mysql.connector").setLevel(logging.WARNING)
+logging.getLogger("flet").setLevel(logging.WARNING)
+logging.getLogger("flet_core").setLevel(logging.WARNING)
+logging.getLogger("flet_runtime").setLevel(logging.WARNING)
+
 from database import (
     inicializar_tablas,
     obtener_cursor,
@@ -349,6 +360,7 @@ def main(page: ft.Page):
                 )
                 datos_usuario = cursor.fetchone()
         except Exception as ex:
+            logger.exception("Error de conexión a MySQL durante iniciar_sesion: %s", ex)
             page.open(ft.SnackBar(ft.Text(f"Error de conexión a BD: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED))
             btn_login.disabled = False
             btn_login.text = "Iniciar Sesión"
@@ -447,7 +459,7 @@ def main(page: ft.Page):
                 cursor.execute("SELECT id, nombre, rol FROM usuarios WHERE id = %s", (id_sesion,))
                 fila_usuario_bd = cursor.fetchone()
         except Exception as ex_ses:
-            logger.error("Error consultando usuario de sesión en MySQL: %s", ex_ses)
+            logger.exception("Error consultando usuario de sesión en MySQL: %s", ex_ses)
             fila_usuario_bd = None
 
     if fila_usuario_bd:
