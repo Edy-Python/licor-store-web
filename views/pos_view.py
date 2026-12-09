@@ -116,6 +116,7 @@ class DataManager:
                     pass
                 for sql_ext in (
                     "ALTER TABLE ventas ADD COLUMN fecha_vencimiento DATE DEFAULT NULL",
+                    "ALTER TABLE ventas ADD COLUMN cliente_celular VARCHAR(30) DEFAULT ''",
                     "ALTER TABLE ventas ADD COLUMN garantia_moneda VARCHAR(5) DEFAULT 'PEN'",
                     "ALTER TABLE ventas ADD COLUMN garantia_estado VARCHAR(20) DEFAULT 'NINGUNA'",
                     "ALTER TABLE ventas ADD COLUMN garantia_fecha_devolucion DATETIME DEFAULT NULL",
@@ -4112,13 +4113,14 @@ class PosView(ft.Container):
                 utilidad_neta_usd = round(t_usd_final - costo_total_ticket_usd, 2) if t_usd_final > 0 else 0.00
 
                 id_cliente, _, num_doc, nom_cli, dir_cli = self._guardar_o_actualizar_cliente_crm(cursor)
+                cel_cli = (self.input_celular.value or "").strip()
                 codigo_ticket_tmp = f"TMP-{secrets.token_hex(8)}"
 
                 cursor.execute("""
                     INSERT INTO ventas (
                         id_cliente,
                         codigo_ticket, fecha_emision, hora_emision, vendedor,
-                        cliente_nombre, cliente_dni, cliente_direccion,
+                        cliente_nombre, cliente_dni, cliente_direccion, cliente_celular,
                         total_pen, total_usd, observaciones, condicion_pago, metodo_pago,
                         monto_efectivo, monto_yape,
                         monto_plin,
@@ -4127,11 +4129,11 @@ class PosView(ft.Container):
                         monto_dolares, vuelto, utilidad_pen, utilidad_usd,
                         moneda, tipo_cambio, garantia_adelanto,
                         fecha_vencimiento, garantia_moneda, garantia_estado
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                 """, (
                     id_cliente,
                     codigo_ticket_tmp, fecha_op_date, hora_op_str, vendedor_actual,
-                    nom_cli, num_doc, dir_cli,
+                    nom_cli, num_doc, dir_cli, cel_cli,
                     t_pen, t_usd_final, obs, condicion, metodo_principal,
                     ef, yp,
                     0.00,
@@ -4282,7 +4284,7 @@ class PosView(ft.Container):
                     SELECT v.fecha_emision, v.hora_emision, v.vendedor, v.cliente_nombre, v.cliente_dni, v.cliente_direccion,
                            v.total_pen, v.total_usd, v.metodo_pago, v.monto_efectivo, v.monto_yape,
                            (COALESCE(v.monto_transferencia, 0) + COALESCE(v.monto_plin, 0)) AS monto_transf,
-                           v.monto_tarjeta, v.vuelto, v.condicion_pago, c.celular,
+                           v.monto_tarjeta, v.vuelto, v.condicion_pago, COALESCE(NULLIF(TRIM(v.cliente_celular), '') COLLATE utf8mb4_general_ci, c.celular COLLATE utf8mb4_general_ci, '') AS celular,
                            v.fecha_vencimiento, COALESCE(v.garantia_adelanto, 0), COALESCE(v.garantia_moneda, 'PEN'), COALESCE(v.garantia_estado, 'NINGUNA')
                     FROM ventas v
                     LEFT JOIN clientes c ON v.cliente_dni = c.dni

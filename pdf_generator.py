@@ -242,7 +242,7 @@ def exportar_ticket_pdf(page: ft.Page, id_venta, codigo_ticket, tipo_cambio=None
                 SELECT v.fecha_emision, v.hora_emision, v.vendedor, v.cliente_nombre, v.cliente_dni, v.cliente_direccion,
                        v.total_pen, v.total_usd, v.metodo_pago, v.monto_efectivo, v.monto_yape,
                        (COALESCE(v.monto_transferencia, 0) + COALESCE(v.monto_plin, 0)) AS monto_transf,
-                       v.monto_tarjeta, v.vuelto, v.condicion_pago, c.celular
+                       v.monto_tarjeta, v.vuelto, v.condicion_pago, COALESCE(NULLIF(TRIM(v.cliente_celular), '') COLLATE utf8mb4_general_ci, c.celular COLLATE utf8mb4_general_ci, '') AS celular
                 FROM ventas v
                 LEFT JOIN clientes c ON v.cliente_dni = c.dni
                 WHERE v.id_venta = %s
