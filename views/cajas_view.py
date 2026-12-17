@@ -3,6 +3,12 @@ import datetime
 from database import obtener_cursor, obtener_caja_abierta
 from pdf_generator import exportar_recibo_abono_pdf, exportar_cierre_turno_pdf
 from time_service import ahora_local, fecha_local, hora_local
+from ui_theme import (
+    CANVAS_BG, CARD_BG, CARD_BORDER, DARK, ORANGE, PRIMARY, SUCCESS,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, KPI_PASTEL,
+    card_container, kpi_card, section_header, status_pill,
+    style_input, style_table, style_tabs,
+)
 from .pos_view import DataManager
 
 class CajasView(ft.Container):
@@ -15,17 +21,12 @@ class CajasView(ft.Container):
         self.caja_abierta_actual = None
         self.visible = False
 
-        # Estilo de tarjeta principal
-        self.padding = 25
-        self.bgcolor = ft.colors.WHITE
-        self.border_radius = 16
-        self.shadow = ft.BoxShadow(
-            spread_radius=0,
-            blur_radius=25,
-            color=ft.colors.with_opacity(0.04, ft.colors.BLACK),
-            offset=ft.Offset(0, 8)
-        )
-        self.border = ft.border.all(1, "#E2E8F0")
+        # Contenedor principal sobre lienzo limpio
+        self.padding = ft.padding.symmetric(horizontal=24, vertical=20)
+        self.bgcolor = CANVAS_BG
+        self.border_radius = 0
+        self.shadow = None
+        self.border = None
 
         # Variables de estado nativas OOP (reemplazan manejos frágiles [None])
         self.monto_efectivo_ventas = 0.0
@@ -50,25 +51,26 @@ class CajasView(ft.Container):
         self.construir_dialogos()
 
     def crear_tarjeta_caja(self, titulo, label_valor, color_borde):
-        return ft.Container(
-            content=ft.Column([
-                ft.Text(titulo, size=11, color=ft.colors.GREY_700, weight=ft.FontWeight.BOLD, no_wrap=True),
-                label_valor
-            ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-            padding=10, bgcolor=ft.colors.WHITE, border_radius=10, border=ft.border.all(2, color_borde), width=140
+        return kpi_card(
+            titulo,
+            label_valor,
+            bg=CARD_BG,
+            border_color=color_borde,
+            padding=14,
+            width=165,
         )
 
     def construir_interfaz(self):
         # --- TARJETAS RESUMEN DE CAJA ---
-        self.lbl_caja_efectivo = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.GREEN)
-        self.lbl_caja_cobranzas = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.TEAL_700)
-        self.lbl_caja_yape = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.PURPLE)
-        self.lbl_caja_transferencia = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.BLUE_700)
-        self.lbl_caja_tarjeta = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.ORANGE)
-        self.lbl_caja_credito = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.INDIGO_700)
-        self.lbl_caja_gastos = ft.Text("S/ 0.00", size=18, weight=ft.FontWeight.BOLD, color=ft.colors.RED_700)
-        self.lbl_caja_total = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=ft.colors.BLACK)
-        self.lbl_caja_dolares = ft.Text("$ 0.00", size=20, weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_800)
+        self.lbl_caja_efectivo = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["efectivo"][2])
+        self.lbl_caja_cobranzas = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["cobranzas"][2])
+        self.lbl_caja_yape = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["yape"][2])
+        self.lbl_caja_transferencia = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["transferencia"][2])
+        self.lbl_caja_tarjeta = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["tarjeta"][2])
+        self.lbl_caja_credito = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["creditos"][2])
+        self.lbl_caja_gastos = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["gastos"][2])
+        self.lbl_caja_total = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["total"][2])
+        self.lbl_caja_dolares = ft.Text("$ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["dolares"][2])
 
         # --- TAB 1: CONTROL DE CAJA Y ARQUEO ---
         self.date_picker_cajas = ft.DatePicker(
@@ -83,155 +85,273 @@ class CajasView(ft.Container):
         )
         self.page.overlay.append(self.date_picker_cajas)
 
-        self.input_fecha_caja = ft.TextField(
+        self.input_fecha_caja = style_input(ft.TextField(
             label="Fecha",
             value=str(fecha_local()),
             read_only=True,
-            col={"sm": 8, "md": 3},
-            height=42,
-            text_size=13,
-            dense=True
-        )
+        ))
         self.btn_calendario = ft.IconButton(
-            icon=ft.icons.CALENDAR_MONTH,
-            icon_color=ft.colors.BLUE,
+            icon=ft.icons.CALENDAR_TODAY_OUTLINED,
+            icon_color=TEXT_MUTED,
+            icon_size=18,
+            tooltip="Seleccionar fecha",
             on_click=lambda _: self.page.open(self.date_picker_cajas),
-            col={"sm": 4, "md": 1}
+        )
+        fecha_box_cajas = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Container(self.input_fecha_caja, expand=True),
+                    self.btn_calendario,
+                ],
+                spacing=2,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            col={"xs": 12, "sm": 6, "md": 3},
         )
         self.btn_buscar_caja = ft.ElevatedButton(
             "Consultar Día",
             icon=ft.icons.SEARCH,
             on_click=self.cargar_datos_cajas,
-            bgcolor=ft.colors.BLUE_700,
+            bgcolor=PRIMARY,
             color=ft.colors.WHITE,
-            col={"sm": 12, "md": 4},
-            height=42
+            col={"xs": 12, "sm": 6, "md": 3},
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
         self.btn_arqueo = ft.ElevatedButton(
             "Arqueo de Caja",
             icon=ft.icons.ACCOUNT_BALANCE,
             on_click=self.abrir_arqueo,
-            bgcolor=ft.colors.GREEN_700,
+            bgcolor=SUCCESS,
             color=ft.colors.WHITE,
-            col={"sm": 12, "md": 4},
-            height=42
+            col={"xs": 12, "sm": 6, "md": 3},
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
+        )
+        self.btn_gasto_tab1 = ft.ElevatedButton(
+            "+ Registrar Gasto / Egreso",
+            on_click=lambda _: self.abrir_nuevo_gasto(),
+            bgcolor=ORANGE,
+            color=ft.colors.WHITE,
+            col={"xs": 12, "sm": 6, "md": 3},
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
 
-        self.tabla_cajas = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_cajas = style_table(ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("Ticket", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Hora", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Condición", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("M. Principal", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Efectivo", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Yape", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Transferencia", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Tarjeta", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Total (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Dólares ($)", weight=ft.FontWeight.BOLD))
+                ft.DataColumn(ft.Text("Ticket")),
+                ft.DataColumn(ft.Text("Hora")),
+                ft.DataColumn(ft.Text("Condición")),
+                ft.DataColumn(ft.Text("M. Principal")),
+                ft.DataColumn(ft.Text("Efectivo")),
+                ft.DataColumn(ft.Text("Yape")),
+                ft.DataColumn(ft.Text("Transferencia")),
+                ft.DataColumn(ft.Text("Tarjeta")),
+                ft.DataColumn(ft.Text("Total (S/)")),
+                ft.DataColumn(ft.Text("Dólares ($)")),
             ],
-            rows=[]
+            rows=[],
+        ))
+
+        kpi_col = {"xs": 10, "sm": 10, "md": 5, "lg": 4}
+        grid_kpis = ft.ResponsiveRow(
+            [
+                kpi_card(
+                    "Efectivo Ventas",
+                    self.lbl_caja_efectivo,
+                    bg=KPI_PASTEL["efectivo"][0],
+                    border_color=KPI_PASTEL["efectivo"][1],
+                    icon=ft.icons.POINT_OF_SALE,
+                    icon_color=KPI_PASTEL["efectivo"][2],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Cobranzas Crédito",
+                    self.lbl_caja_cobranzas,
+                    bg=KPI_PASTEL["cobranzas"][0],
+                    border_color=KPI_PASTEL["cobranzas"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Yape",
+                    self.lbl_caja_yape,
+                    bg=KPI_PASTEL["yape"][0],
+                    border_color=KPI_PASTEL["yape"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Transferencia",
+                    self.lbl_caja_transferencia,
+                    bg=KPI_PASTEL["transferencia"][0],
+                    border_color=KPI_PASTEL["transferencia"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Tarjeta",
+                    self.lbl_caja_tarjeta,
+                    bg=KPI_PASTEL["tarjeta"][0],
+                    border_color=KPI_PASTEL["tarjeta"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Créditos Emitidos",
+                    self.lbl_caja_credito,
+                    bg=KPI_PASTEL["creditos"][0],
+                    border_color=KPI_PASTEL["creditos"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "Gastos del Día",
+                    self.lbl_caja_gastos,
+                    bg=KPI_PASTEL["gastos"][0],
+                    border_color=KPI_PASTEL["gastos"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "TOTAL VENTAS (S/)",
+                    self.lbl_caja_total,
+                    bg=KPI_PASTEL["total"][0],
+                    border_color=KPI_PASTEL["total"][1],
+                    col=kpi_col,
+                ),
+                kpi_card(
+                    "DÓLARES",
+                    self.lbl_caja_dolares,
+                    bg=KPI_PASTEL["dolares"][0],
+                    border_color=KPI_PASTEL["dolares"][1],
+                    col=kpi_col,
+                ),
+            ],
+            columns=20,
+            spacing=12,
+            run_spacing=12,
+        )
+
+        card_operaciones = card_container(
+            ft.Column(
+                [
+                    section_header("Operaciones del Turno", size=16),
+                    ft.Row([self.tabla_cajas], scroll=ft.ScrollMode.AUTO),
+                ],
+                spacing=12,
+            ),
+            padding=18,
         )
 
         self.tab_caja_diaria = ft.Container(
             content=ft.Column([
-                ft.ResponsiveRow([self.input_fecha_caja, self.btn_calendario, self.btn_buscar_caja, self.btn_arqueo]),
-                ft.Divider(),
-                ft.Row([
-                    self.crear_tarjeta_caja("Efectivo Ventas", self.lbl_caja_efectivo, ft.colors.GREEN),
-                    self.crear_tarjeta_caja("Cobranzas Crédito", self.lbl_caja_cobranzas, ft.colors.TEAL_700),
-                    self.crear_tarjeta_caja("Yape", self.lbl_caja_yape, ft.colors.PURPLE),
-                    self.crear_tarjeta_caja("Transferencia", self.lbl_caja_transferencia, ft.colors.BLUE_700),
-                    self.crear_tarjeta_caja("Tarjeta", self.lbl_caja_tarjeta, ft.colors.ORANGE),
-                    self.crear_tarjeta_caja("Créditos Emitidos", self.lbl_caja_credito, ft.colors.INDIGO_700),
-                    self.crear_tarjeta_caja("Gastos del Día", self.lbl_caja_gastos, ft.colors.RED_700),
-                    self.crear_tarjeta_caja("TOTAL VENTAS (S/)", self.lbl_caja_total, ft.colors.BLACK),
-                    self.crear_tarjeta_caja("DÓLARES FÍSICOS", self.lbl_caja_dolares, ft.colors.GREEN_800)
-                ], wrap=True, alignment=ft.MainAxisAlignment.SPACE_EVENLY),
-                ft.Divider(),
-                ft.Column([self.tabla_cajas], scroll=ft.ScrollMode.AUTO)
-            ]),
-            visible=True
+                ft.ResponsiveRow(
+                    [fecha_box_cajas, self.btn_buscar_caja, self.btn_arqueo, self.btn_gasto_tab1],
+                    spacing=12,
+                    run_spacing=10,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                grid_kpis,
+                card_operaciones,
+            ], spacing=16),
+            visible=True,
         )
 
         # --- TAB 2: CUENTAS POR COBRAR (CRÉDITOS) ---
-        self.lbl_total_por_cobrar = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=ft.colors.RED_700)
-        self.card_total_por_cobrar = ft.Container(
-            content=ft.Column([
-                ft.Text("Total Deuda por Cobrar", size=12, color=ft.colors.GREY_700, weight=ft.FontWeight.BOLD),
-                self.lbl_total_por_cobrar
-            ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-            padding=12, bgcolor=ft.colors.WHITE, border_radius=10, border=ft.border.all(2, ft.colors.RED_400), width=220
+        self.lbl_total_por_cobrar = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["gastos"][2])
+        self.card_total_por_cobrar = kpi_card(
+            "Total Deuda por Cobrar",
+            self.lbl_total_por_cobrar,
+            bg=KPI_PASTEL["gastos"][0],
+            border_color=KPI_PASTEL["gastos"][1],
+            icon=ft.icons.ACCOUNT_BALANCE_WALLET,
+            icon_color=KPI_PASTEL["gastos"][2],
+            width=260,
         )
 
-        self.input_buscar_credito = ft.TextField(
+        self.input_buscar_credito = style_input(ft.TextField(
             label="Buscar Crédito",
             hint_text="Ticket o Cliente...",
             prefix_icon=ft.icons.SEARCH,
             on_change=lambda _: self.cargar_cuentas_cobrar(),
             col={"sm": 12, "md": 5},
-            height=42,
-            text_size=13,
-            dense=True
-        )
+        ))
         self.check_solo_pendientes = ft.Checkbox(
             label="Solo créditos pendientes con deuda",
             value=True,
             on_change=lambda _: self.cargar_cuentas_cobrar(),
-            col={"sm": 12, "md": 4}
+            col={"sm": 12, "md": 4},
         )
         self.btn_recargar_creditos = ft.ElevatedButton(
             "Actualizar",
             icon=ft.icons.REFRESH,
             on_click=lambda _: self.cargar_cuentas_cobrar(),
-            bgcolor=ft.colors.BLUE_GREY_700,
+            bgcolor=DARK,
             color=ft.colors.WHITE,
             col={"sm": 12, "md": 3},
-            height=42
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
 
-        self.tabla_creditos = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_creditos = style_table(ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("Ticket", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Fecha", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Cliente", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("DNI/RUC", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Total Venta (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Abonado (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Saldo Deuda (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Estado", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD))
+                ft.DataColumn(ft.Text("Ticket")),
+                ft.DataColumn(ft.Text("Fecha")),
+                ft.DataColumn(ft.Text("Cliente")),
+                ft.DataColumn(ft.Text("DNI/RUC")),
+                ft.DataColumn(ft.Text("Total Venta (S/)")),
+                ft.DataColumn(ft.Text("Abonado (S/)")),
+                ft.DataColumn(ft.Text("Saldo Deuda (S/)")),
+                ft.DataColumn(ft.Text("Estado")),
+                ft.DataColumn(ft.Text("Acciones")),
             ],
-            rows=[]
-        )
+            rows=[],
+        ), min_row_height=46, max_row_height=76)
 
         self.tab_cuentas_cobrar = ft.Container(
             content=ft.Column([
                 ft.Row([
                     self.card_total_por_cobrar,
-                    ft.Container(expand=True),
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.ResponsiveRow([self.input_buscar_credito, self.check_solo_pendientes, self.btn_recargar_creditos]),
-                ft.Divider(),
-                ft.Column([self.tabla_creditos], scroll=ft.ScrollMode.AUTO)
-            ]),
-            visible=False
+                ], alignment=ft.MainAxisAlignment.START),
+                card_container(
+                    ft.Column([
+                        section_header("Cartera de Créditos y Cobranzas", icon=ft.icons.ACCOUNT_BALANCE_WALLET, size=16),
+                        ft.ResponsiveRow(
+                            [self.input_buscar_credito, self.check_solo_pendientes, self.btn_recargar_creditos],
+                            spacing=12,
+                            run_spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Row([self.tabla_creditos], scroll=ft.ScrollMode.AUTO),
+                    ], spacing=14),
+                    padding=18,
+                ),
+            ], spacing=16),
+            visible=False,
         )
 
         # --- TAB 3: GASTOS Y CAJA CHICA ---
-        self.lbl_total_gastos_dia = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=ft.colors.RED_700)
-        self.card_total_gastos = ft.Container(
-            content=ft.Column([
-                ft.Text("Total Egresos del Día", size=12, color=ft.colors.GREY_700, weight=ft.FontWeight.BOLD),
-                self.lbl_total_gastos_dia
-            ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-            padding=12, bgcolor=ft.colors.WHITE, border_radius=10, border=ft.border.all(2, ft.colors.RED_400), width=200
+        self.lbl_total_gastos_dia = ft.Text("S/ 0.00", size=20, weight=ft.FontWeight.BOLD, color=KPI_PASTEL["gastos"][2])
+        self.card_total_gastos = kpi_card(
+            "Total Egresos del Día",
+            self.lbl_total_gastos_dia,
+            bg=KPI_PASTEL["gastos"][0],
+            border_color=KPI_PASTEL["gastos"][1],
+            icon=ft.icons.MONEY_OFF,
+            icon_color=KPI_PASTEL["gastos"][2],
+            width=240,
         )
 
         self.date_picker_gastos = ft.DatePicker(
@@ -246,138 +366,172 @@ class CajasView(ft.Container):
         )
         self.page.overlay.append(self.date_picker_gastos)
 
-        self.input_fecha_gastos = ft.TextField(
+        self.input_fecha_gastos = style_input(ft.TextField(
             label="Fecha",
             value=str(fecha_local()),
             read_only=True,
-            col={"sm": 8, "md": 3},
-            height=42,
-            text_size=13,
-            dense=True
-        )
+        ))
         self.btn_cal_gastos = ft.IconButton(
-            icon=ft.icons.CALENDAR_MONTH,
-            icon_color=ft.colors.BLUE,
+            icon=ft.icons.CALENDAR_TODAY_OUTLINED,
+            icon_color=TEXT_MUTED,
+            icon_size=18,
+            tooltip="Seleccionar fecha",
             on_click=lambda _: self.page.open(self.date_picker_gastos),
-            col={"sm": 4, "md": 1}
+        )
+        fecha_box_gastos = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Container(self.input_fecha_gastos, expand=True),
+                    self.btn_cal_gastos,
+                ],
+                spacing=2,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            col={"xs": 12, "sm": 6, "md": 4},
         )
         self.btn_buscar_gastos = ft.ElevatedButton(
             "Consultar Día",
             icon=ft.icons.SEARCH,
             on_click=lambda _: self.cargar_gastos_dia(),
-            bgcolor=ft.colors.BLUE_700,
+            bgcolor=PRIMARY,
             color=ft.colors.WHITE,
-            col={"sm": 12, "md": 4},
-            height=42
+            col={"xs": 12, "sm": 6, "md": 4},
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
         self.btn_nuevo_gasto = ft.ElevatedButton(
             "Registrar Egreso",
             icon=ft.icons.ADD_CARD,
             on_click=lambda _: self.abrir_nuevo_gasto(),
-            bgcolor=ft.colors.RED_700,
+            bgcolor=ORANGE,
             color=ft.colors.WHITE,
-            col={"sm": 12, "md": 4},
-            height=42
+            col={"xs": 12, "sm": 12, "md": 4},
+            height=42,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
 
-        self.tabla_gastos = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_gastos = style_table(ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("N°", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Hora", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Concepto / Motivo", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Categoría", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Monto (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Comprobante", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Usuario", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD))
+                ft.DataColumn(ft.Text("N°")),
+                ft.DataColumn(ft.Text("Hora")),
+                ft.DataColumn(ft.Text("Concepto / Motivo")),
+                ft.DataColumn(ft.Text("Categoría")),
+                ft.DataColumn(ft.Text("Monto (S/)")),
+                ft.DataColumn(ft.Text("Comprobante")),
+                ft.DataColumn(ft.Text("Usuario")),
+                ft.DataColumn(ft.Text("Acciones")),
             ],
-            rows=[]
-        )
+            rows=[],
+        ))
 
         self.tab_gastos_caja = ft.Container(
             content=ft.Column([
                 ft.Row([
                     self.card_total_gastos,
-                    ft.Container(expand=True),
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.ResponsiveRow([self.input_fecha_gastos, self.btn_cal_gastos, self.btn_buscar_gastos, self.btn_nuevo_gasto]),
-                ft.Divider(),
-                ft.Column([self.tabla_gastos], scroll=ft.ScrollMode.AUTO)
-            ]),
-            visible=False
+                ], alignment=ft.MainAxisAlignment.START),
+                card_container(
+                    ft.Column([
+                        section_header("Gastos y Salidas de Caja Chica", icon=ft.icons.MONEY_OFF, icon_color=ORANGE, size=16),
+                        ft.ResponsiveRow(
+                            [fecha_box_gastos, self.btn_buscar_gastos, self.btn_nuevo_gasto],
+                            spacing=12,
+                            run_spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Row([self.tabla_gastos], scroll=ft.ScrollMode.AUTO),
+                    ], spacing=14),
+                    padding=18,
+                ),
+            ], spacing=16),
+            visible=False,
         )
 
         # --- TAB 4: HISTORIAL DE CIERRES DE TURNO ---
-        self.tabla_cierres_caja = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_cierres_caja = style_table(ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("Turno", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Fecha", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Hora", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Cajero", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Apertura (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Esperado (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Físico (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Diferencia (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Estado", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD))
+                ft.DataColumn(ft.Text("Turno")),
+                ft.DataColumn(ft.Text("Fecha")),
+                ft.DataColumn(ft.Text("Hora")),
+                ft.DataColumn(ft.Text("Cajero")),
+                ft.DataColumn(ft.Text("Apertura (S/)")),
+                ft.DataColumn(ft.Text("Esperado (S/)")),
+                ft.DataColumn(ft.Text("Físico (S/)")),
+                ft.DataColumn(ft.Text("Diferencia (S/)")),
+                ft.DataColumn(ft.Text("Estado")),
+                ft.DataColumn(ft.Text("Acciones")),
             ],
-            rows=[]
-        )
+            rows=[],
+        ))
 
         self.btn_recargar_cierres = ft.ElevatedButton(
             "Actualizar Historial",
             icon=ft.icons.REFRESH,
             on_click=self.cargar_historial_cierres,
-            bgcolor=ft.colors.BLUE_GREY_700,
+            bgcolor=DARK,
             color=ft.colors.WHITE,
-            height=45
+            height=40,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=14, vertical=10),
+            ),
         )
 
         self.tab_historial_cierres = ft.Container(
-            content=ft.Column([
-                ft.Row([
-                    ft.Text("Historial de Cierres de Turno y Cuadres de Caja", size=16, weight=ft.FontWeight.BOLD, color="#1E293B"),
-                    ft.Container(expand=True),
-                    self.btn_recargar_cierres
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Divider(),
-                ft.Column([self.tabla_cierres_caja], scroll=ft.ScrollMode.AUTO)
-            ]),
-            visible=False
+            content=card_container(
+                ft.Column([
+                    section_header(
+                        "Historial de Cierres de Turno y Cuadres de Caja",
+                        icon=ft.icons.HISTORY,
+                        trailing=self.btn_recargar_cierres,
+                        size=16,
+                    ),
+                    ft.Row([self.tabla_cierres_caja], scroll=ft.ScrollMode.AUTO),
+                ], spacing=14),
+                padding=18,
+            ),
+            visible=False,
         )
 
         # --- BANNER DE ESTADO DE TURNO DE CAJA (ABIERTO / CERRADO) ---
-        self.icono_estado_turno = ft.Icon(ft.icons.LOCK_OUTLINE_ROUNDED, color="#DC2626", size=26)
+        self.icono_estado_turno = ft.Icon(ft.icons.LOCK_OUTLINE_ROUNDED, color="#D97706", size=24)
         self.lbl_estado_turno_titulo = ft.Text(
             "CAJA CERRADA — Sin turno activo",
             size=14,
             weight=ft.FontWeight.BOLD,
-            color="#991B1B"
+            color="#92400E"
         )
         self.lbl_estado_turno_detalle = ft.Text(
             "Debe aperturar la caja e ingresar el Tipo de Cambio del día para habilitar las ventas.",
             size=12,
-            color="#7F1D1D"
+            color="#B45309"
         )
         self.btn_accion_turno_banner = ft.ElevatedButton(
             "Aperturar Caja",
             icon=ft.icons.LOCK_OPEN_ROUNDED,
             bgcolor="#059669",
             color=ft.colors.WHITE,
-            height=40,
-            on_click=self.abrir_dialogo_apertura
+            height=38,
+            on_click=self.abrir_dialogo_apertura,
+            style=ft.ButtonStyle(
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+                padding=ft.padding.symmetric(horizontal=16, vertical=8),
+            ),
         )
         self.panel_estado_turno_caja = ft.Container(
             padding=ft.padding.symmetric(horizontal=16, vertical=12),
-            bgcolor="#FEF2F2",
-            border=ft.border.all(1.5, "#DC2626"),
-            border_radius=10,
+            bgcolor="#FFFBEB",
+            border=ft.border.all(1.2, "#FCD34D"),
+            border_radius=12,
             content=ft.Row([
                 self.icono_estado_turno,
                 ft.Column([
@@ -389,50 +543,53 @@ class CajasView(ft.Container):
         )
 
         # --- NAVEGACIÓN POR PESTAÑAS ---
-        self.tabs_cajas = ft.Tabs(
+        def _tab_item(texto, icono):
+            return ft.Tab(
+                tab_content=ft.Row(
+                    [ft.Icon(icono, size=17), ft.Text(texto, size=13, weight=ft.FontWeight.W_600)],
+                    spacing=6,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            )
+
+        self.tabs_cajas = style_tabs(ft.Tabs(
             selected_index=0,
-            animation_duration=200,
             tabs=[
-                ft.Tab(text="Control de Caja y Arqueo", icon=ft.icons.POINT_OF_SALE),
-                ft.Tab(text="Cuentas por Cobrar (Créditos)", icon=ft.icons.ACCOUNT_BALANCE_WALLET),
-                ft.Tab(text="Gastos y Caja Chica", icon=ft.icons.MONEY_OFF),
-                ft.Tab(text="Historial de Cierres de Turno", icon=ft.icons.HISTORY)
+                _tab_item("Control de Caja y Arqueo", ft.icons.POINT_OF_SALE),
+                _tab_item("Cuentas por Cobrar (Créditos)", ft.icons.ACCOUNT_BALANCE_WALLET),
+                _tab_item("Gastos y Caja Chica", ft.icons.MONEY_OFF),
+                _tab_item("Historial de Cierres de Turno", ft.icons.HISTORY),
             ],
-            on_change=self.cambiar_pestana_cajas
-        )
+            on_change=self.cambiar_pestana_cajas,
+        ))
 
         # Montaje del contenedor principal
         self.content = ft.Column([
-            ft.Text("Gestión Financiera y Cajas", size=24, weight=ft.FontWeight.BOLD),
+            ft.Text("Gestión Financiera y Cajas", size=22, weight=ft.FontWeight.W_700, color=TEXT_PRIMARY),
             self.panel_estado_turno_caja,
             self.tabs_cajas,
             self.tab_caja_diaria,
             self.tab_cuentas_cobrar,
             self.tab_gastos_caja,
-            self.tab_historial_cierres
-        ], spacing=15)
+            self.tab_historial_cierres,
+        ], spacing=14)
 
     def construir_dialogos(self):
         # 0. Diálogo de Apertura Obligatoria de Caja con Tipo de Cambio del Día
-        self.inp_apertura_monto = ft.TextField(
+        self.inp_apertura_monto = style_input(ft.TextField(
             label="Monto Base de Apertura (S/) *",
             value="0.00",
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix_icon=ft.icons.PAYMENTS_OUTLINED,
-            height=44,
-            text_size=14,
-            dense=True
-        )
-        self.inp_apertura_tc = ft.TextField(
+        ))
+        self.inp_apertura_tc = style_input(ft.TextField(
             label="Tipo de Cambio del Día (S/ por $1) *",
             value=DataManager.formatear_tc(DataManager.tc_actual),
             keyboard_type=ft.KeyboardType.NUMBER,
             prefix_icon=ft.icons.CURRENCY_EXCHANGE,
-            height=44,
-            text_size=14,
-            dense=True,
             on_submit=self.confirmar_apertura_caja_bd
-        )
+        ))
         self.btn_confirmar_apertura = ft.ElevatedButton(
             "Confirmar Apertura de Caja",
             icon=ft.icons.LOCK_OPEN_ROUNDED,
@@ -465,10 +622,10 @@ class CajasView(ft.Container):
         )
 
         # 1. Diálogo Arqueo
-        self.inp_base_inicial = ft.TextField(label="Base Inicial de Apertura (S/)", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        self.inp_gastos_salidas = ft.TextField(label="Gastos / Salidas de Caja (S/)", value="0.00", read_only=True, helper_text="Calculado automáticamente desde gastos registrados", col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        self.inp_conteo_fisico = ft.TextField(label="Efectivo Físico Contado en Gaveta (S/)", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12}, height=42, text_size=13, dense=True)
-        self.inp_obs_cierre = ft.TextField(label="Observaciones del Cierre de Turno (Opcional)", multiline=True, min_lines=2, max_lines=3, col={"sm": 12}, text_size=13, dense=True)
+        self.inp_base_inicial = style_input(ft.TextField(label="Base Inicial de Apertura (S/)", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}))
+        self.inp_gastos_salidas = style_input(ft.TextField(label="Gastos / Salidas de Caja (S/)", value="0.00", read_only=True, helper_text="Calculado automáticamente desde gastos registrados", col={"sm": 12, "md": 6}))
+        self.inp_conteo_fisico = style_input(ft.TextField(label="Efectivo Físico Contado en Gaveta (S/)", value="0.00", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12}))
+        self.inp_obs_cierre = style_input(ft.TextField(label="Observaciones del Cierre de Turno (Opcional)", multiline=True, min_lines=2, max_lines=3, col={"sm": 12}))
         self.lbl_arq_ventas = ft.Text("Efectivo por Ventas del Día: S/ 0.00", size=13, weight=ft.FontWeight.BOLD)
         self.lbl_arq_cobranzas = ft.Text("Cobranzas Crédito en Efectivo: S/ 0.00", size=13, weight=ft.FontWeight.BOLD, color=ft.colors.TEAL_800)
         self.lbl_arq_garantias_rec = ft.Text("Garantías en Custodia Recibidas: S/ 0.00 | $ 0.00", size=12, weight=ft.FontWeight.W_600, color="#1D4ED8")
@@ -510,7 +667,7 @@ class CajasView(ft.Container):
 
         # 2. Diálogo Abono de Crédito
         self.lbl_info_abono = ft.Text("", size=14)
-        self.drop_moneda_deuda_abono = ft.Dropdown(
+        self.drop_moneda_deuda_abono = style_input(ft.Dropdown(
             label="Deuda a Abonar",
             options=[
                 ft.dropdown.Option(key="PEN", text="Deuda en Soles (S/)"),
@@ -520,12 +677,9 @@ class CajasView(ft.Container):
             visible=False,
             on_change=self.cambiar_moneda_deuda_abono,
             col={"sm": 12},
-            height=42,
-            text_size=13,
-            dense=True
-        )
-        self.inp_monto_abono = ft.TextField(label="Monto a Abonar (S/)", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        self.drop_metodo_abono = ft.Dropdown(
+        ))
+        self.inp_monto_abono = style_input(ft.TextField(label="Monto a Abonar (S/)", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}))
+        self.drop_metodo_abono = style_input(ft.Dropdown(
             label="Método de Pago",
             options=[
                 ft.dropdown.Option("Efectivo"),
@@ -535,9 +689,8 @@ class CajasView(ft.Container):
                 ft.dropdown.Option("Dólares")
             ],
             value="Efectivo", col={"sm": 12, "md": 6},
-            height=42, text_size=13, dense=True
-        )
-        self.inp_obs_abono = ft.TextField(label="Observación / Nota del Abono (Opcional)", col={"sm": 12}, height=42, text_size=13, dense=True)
+        ))
+        self.inp_obs_abono = style_input(ft.TextField(label="Observación / Nota del Abono (Opcional)", col={"sm": 12}))
 
         self.dialogo_abono = ft.AlertDialog(
             title=ft.Text("Registrar Cobro / Abono de Crédito", weight=ft.FontWeight.BOLD),
@@ -558,21 +711,18 @@ class CajasView(ft.Container):
         )
 
         # 3. Diálogo Historial de Abonos
-        self.tabla_historial_abonos = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=6,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_historial_abonos = style_table(ft.DataTable(
             columns=[
-                ft.DataColumn(ft.Text("Fecha", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Hora", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Monto (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Método", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Usuario", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Nota", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Recibo", weight=ft.FontWeight.BOLD))
+                ft.DataColumn(ft.Text("Fecha")),
+                ft.DataColumn(ft.Text("Hora")),
+                ft.DataColumn(ft.Text("Monto (S/)")),
+                ft.DataColumn(ft.Text("Método")),
+                ft.DataColumn(ft.Text("Usuario")),
+                ft.DataColumn(ft.Text("Nota")),
+                ft.DataColumn(ft.Text("Recibo"))
             ],
             rows=[]
-        )
+        ))
         self.lbl_historial_titulo = ft.Text("", weight=ft.FontWeight.BOLD, size=14)
 
         self.dialogo_historial_abonos = ft.AlertDialog(
@@ -582,7 +732,13 @@ class CajasView(ft.Container):
                 content=ft.Column([
                     self.lbl_historial_titulo,
                     ft.Divider(),
-                    ft.Container(content=ft.Column([self.tabla_historial_abonos], scroll=ft.ScrollMode.AUTO), height=300)
+                    ft.Container(
+                        content=ft.Column(
+                            [ft.Row([self.tabla_historial_abonos], scroll=ft.ScrollMode.AUTO)],
+                            scroll=ft.ScrollMode.AUTO,
+                        ),
+                        height=300,
+                    )
                 ], tight=True)
             ),
             actions=[
@@ -591,9 +747,9 @@ class CajasView(ft.Container):
         )
 
         # 4. Diálogo Nuevo Gasto
-        self.inp_gasto_concepto = ft.TextField(label="Concepto / Detalle del Gasto", col={"sm": 12}, height=42, text_size=13, dense=True)
-        self.inp_gasto_monto = ft.TextField(label="Monto en Soles (S/)", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}, height=42, text_size=13, dense=True)
-        self.drop_gasto_cat = ft.Dropdown(
+        self.inp_gasto_concepto = style_input(ft.TextField(label="Concepto / Detalle del Gasto", col={"sm": 12}))
+        self.inp_gasto_monto = style_input(ft.TextField(label="Monto en Soles (S/)", keyboard_type=ft.KeyboardType.NUMBER, col={"sm": 12, "md": 6}))
+        self.drop_gasto_cat = style_input(ft.Dropdown(
             label="Categoría",
             options=[
                 ft.dropdown.Option("Suministros / Tienda"),
@@ -604,9 +760,8 @@ class CajasView(ft.Container):
                 ft.dropdown.Option("Otro")
             ],
             value="Suministros / Tienda", col={"sm": 12, "md": 6},
-            height=42, text_size=13, dense=True
-        )
-        self.inp_gasto_comp = ft.TextField(label="N° Comprobante / Recibo (Opcional)", col={"sm": 12}, height=42, text_size=13, dense=True)
+        ))
+        self.inp_gasto_comp = style_input(ft.TextField(label="N° Comprobante / Recibo (Opcional)", col={"sm": 12}))
 
         self.dialogo_nuevo_gasto = ft.AlertDialog(
             title=ft.Text("Registrar Egreso / Gasto de Caja Chica", weight=ft.FontWeight.BOLD),
@@ -686,41 +841,41 @@ class CajasView(ft.Container):
         if caja:
             tc_turno = caja.get("tipo_cambio_apertura") or float(DataManager.tc_actual or 3.75)
             hora_ap = str(caja.get("hora_apertura") or caja.get("hora") or "")[:8]
-            self.panel_estado_turno_caja.bgcolor = "#ECFDF5"
-            self.panel_estado_turno_caja.border = ft.border.all(1.5, "#10B981")
+            self.panel_estado_turno_caja.bgcolor = "#F0FDF4"
+            self.panel_estado_turno_caja.border = ft.border.all(1.2, "#86EFAC")
             self.icono_estado_turno.name = ft.icons.CHECK_CIRCLE_ROUNDED
-            self.icono_estado_turno.color = "#059669"
+            self.icono_estado_turno.color = "#16A34A"
             self.lbl_estado_turno_titulo.value = f"CAJA ABIERTA — Turno CC-{caja['id_cierre']:05d}"
-            self.lbl_estado_turno_titulo.color = "#065F46"
+            self.lbl_estado_turno_titulo.color = "#166534"
             self.lbl_estado_turno_detalle.value = (
                 f"Fecha: {caja['fecha']}  |  Apertura: {hora_ap}  |  Base: S/ {caja['monto_apertura']:.2f}  |  "
                 f"TC Vigente: S/ {float(DataManager.tc_actual or tc_turno):.3f}  |  Cajero: {str(caja['usuario']).upper()}"
             )
-            self.lbl_estado_turno_detalle.color = "#047857"
+            self.lbl_estado_turno_detalle.color = "#15803D"
             self.btn_accion_turno_banner.text = "Arqueo y Cerrar Caja"
-            self.btn_accion_turno_banner.icon = ft.icons.LOCK_CLOCK
-            self.btn_accion_turno_banner.bgcolor = "#1D4ED8"
+            self.btn_accion_turno_banner.icon = ft.icons.LOCK_OUTLINE
+            self.btn_accion_turno_banner.bgcolor = PRIMARY
             self.btn_accion_turno_banner.on_click = self.abrir_arqueo
             self.btn_arqueo.disabled = False
-            self.btn_arqueo.bgcolor = ft.colors.GREEN_700
+            self.btn_arqueo.bgcolor = SUCCESS
             self.btn_arqueo.tooltip = "Realizar arqueo y cerrar el turno abierto"
         else:
-            self.panel_estado_turno_caja.bgcolor = "#FEF2F2"
-            self.panel_estado_turno_caja.border = ft.border.all(1.5, "#DC2626")
+            self.panel_estado_turno_caja.bgcolor = "#FFFBEB"
+            self.panel_estado_turno_caja.border = ft.border.all(1.2, "#FCD34D")
             self.icono_estado_turno.name = ft.icons.LOCK_OUTLINE_ROUNDED
-            self.icono_estado_turno.color = "#DC2626"
+            self.icono_estado_turno.color = "#D97706"
             self.lbl_estado_turno_titulo.value = "CAJA CERRADA — Sin turno activo"
-            self.lbl_estado_turno_titulo.color = "#991B1B"
+            self.lbl_estado_turno_titulo.color = "#92400E"
             self.lbl_estado_turno_detalle.value = (
                 "Debe aperturar la caja e ingresar el Tipo de Cambio del día para habilitar las ventas."
             )
-            self.lbl_estado_turno_detalle.color = "#7F1D1D"
+            self.lbl_estado_turno_detalle.color = "#B45309"
             self.btn_accion_turno_banner.text = "Aperturar Caja"
             self.btn_accion_turno_banner.icon = ft.icons.LOCK_OPEN_ROUNDED
             self.btn_accion_turno_banner.bgcolor = "#059669"
             self.btn_accion_turno_banner.on_click = self.abrir_dialogo_apertura
             self.btn_arqueo.disabled = True
-            self.btn_arqueo.bgcolor = ft.colors.GREY_500
+            self.btn_arqueo.bgcolor = ft.colors.GREY_400
             self.btn_arqueo.tooltip = "Primero debe aperturar un turno de caja"
 
         if actualizar_pagina and self.page:
@@ -888,25 +1043,25 @@ class CajasView(ft.Container):
                     if cond == "Crédito":
                         tot_cred += float(total)
                         tot_cred_usd += float(t_usd)
-                        color_cond = ft.colors.BLUE_700
+                        pill_cond = status_pill("Crédito", bg="#DBEAFE", fg="#1E40AF")
                     else:
                         tot_ef += ef_neto
                         tot_ya += m_ya
                         tot_tr += m_tr
                         tot_ta += float(ta)
                         tot_usd += float(t_usd) if float(t_usd) > 0 else m_dl
-                        color_cond = ft.colors.GREEN_700
+                        pill_cond = status_pill("Contado", bg="#DCFCE7", fg="#166534")
                         
                     tot_gral += float(total)
                     
                     self.tabla_cajas.rows.append(ft.DataRow(cells=[
                         ft.DataCell(ft.Text(cod)), ft.DataCell(ft.Text(str(hora))),
-                        ft.DataCell(ft.Text(cond, color=color_cond, weight=ft.FontWeight.BOLD)),
+                        ft.DataCell(pill_cond),
                         ft.DataCell(ft.Text(met)),
                         ft.DataCell(ft.Text(f"{ef_neto:.2f}")), ft.DataCell(ft.Text(f"{m_ya:.2f}")),
                         ft.DataCell(ft.Text(f"{m_tr:.2f}")),
                         ft.DataCell(ft.Text(f"{float(ta):.2f}")), ft.DataCell(ft.Text(f"{float(total):.2f}", weight=ft.FontWeight.BOLD)),
-                        ft.DataCell(ft.Text(f"{float(t_usd):.2f}", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_800))
+                        ft.DataCell(ft.Text(f"{float(t_usd):.2f}", weight=ft.FontWeight.BOLD, color=KPI_PASTEL["dolares"][2]))
                     ]))
 
                 cursor.execute("SELECT COALESCE(SUM(monto), 0) FROM pagos_credito WHERE fecha = %s AND metodo_pago = 'Efectivo'", (fecha_consulta,))

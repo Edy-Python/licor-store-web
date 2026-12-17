@@ -7,6 +7,7 @@ from num2words import num2words
 from database import obtener_cursor, obtener_caja_abierta
 from pdf_generator import exportar_ticket_pdf, exportar_proforma_pdf, monto_a_letras_moneda
 from time_service import ahora_local, fecha_local
+import ui_theme as theme
 
 logger = logging.getLogger("likio.pos")
 
@@ -935,7 +936,7 @@ class PosView(ft.Container):
         self.proforma_vinculada_id: int | None = None
         self.proforma_vinculada_codigo = ""
         self.visible = True
-        self.padding = 20
+        self.padding = 0
 
         # Estado de la vista POS
         self.condicion_cobro_estado = "Contado"
@@ -955,28 +956,15 @@ class PosView(ft.Container):
             "unidades_empaque": 1
         }
 
-        # Estilos visuales
+        # Estilos visuales unificados con ui_theme
         self.estilo_tarjeta = {
-            "padding": 25,
-            "bgcolor": ft.colors.WHITE,
-            "border_radius": 16,
-            "shadow": ft.BoxShadow(
-                spread_radius=0,
-                blur_radius=25,
-                color=ft.colors.with_opacity(0.04, ft.colors.BLACK),
-                offset=ft.Offset(0, 8)
-            ),
-            "border": ft.border.all(1, "#E2E8F0")
+            "padding": 18,
+            "bgcolor": theme.CARD_BG,
+            "border_radius": 12,
+            "shadow": theme.card_shadow(),
+            "border": ft.border.all(1, theme.CARD_BORDER)
         }
-        self.estilo_input = {
-            "border_color": "#CBD5E1",
-            "focused_border_color": "#2563EB",
-            "border_radius": 8,
-            "dense": True,
-            "height": 42,
-            "text_size": 13,
-            "content_padding": ft.padding.symmetric(horizontal=12, vertical=10)
-        }
+        self.estilo_input = dict(theme.INPUT_STYLE)
 
         # Inicializar Caché en Memoria al arrancar
         DataManager.cargar_todo()
@@ -1002,7 +990,7 @@ class PosView(ft.Container):
             **self.estilo_input
         )
         self.input_dni = ft.TextField(
-            label="N° Documento (Opcional)",
+            label="N° Documento",
             hint_text="DNI / RUC",
             input_filter=ft.InputFilter(allow=True, regex_string=r"^[0-9]{0,11}$", replacement_string=""),
             col={"sm": 12, "md": 4, "lg": 2},
@@ -1085,10 +1073,13 @@ class PosView(ft.Container):
             **self.estilo_input
         )
 
-        self.btn_agregar = ft.ElevatedButton(
-            "Agregar", icon=ft.icons.ADD_SHOPPING_CART,
-            style=ft.ButtonStyle(color=ft.colors.WHITE, bgcolor="#10B981", shape=ft.RoundedRectangleBorder(radius=8)),
-            height=42, on_click=self.agregar_producto, col={"sm": 6, "md": 3, "lg": 3}
+        self.btn_agregar = theme.success_btn(
+            "+ Agregar",
+            icon=ft.icons.ADD_SHOPPING_CART,
+            height=42,
+            radius=8,
+            on_click=self.agregar_producto,
+            col={"sm": 6, "md": 3, "lg": 3},
         )
 
         self.input_observacion = ft.TextField(
@@ -1159,28 +1150,28 @@ class PosView(ft.Container):
         self.fila_categorias = ft.Row(scroll=ft.ScrollMode.AUTO, spacing=8)
 
         # 4. Carrito y Totales
-        self.lbl_total_pen = ft.Text("S/ 0.00", size=32, weight=ft.FontWeight.W_800, color="#059669")
-        self.lbl_total_usd = ft.Text("$ 0.00", size=24, weight=ft.FontWeight.BOLD, color="#64748B")
+        self.lbl_subtotal_pen_resumen = ft.Text("S/ 0.00", size=13, weight=ft.FontWeight.W_600, color=theme.TEXT_PRIMARY)
+        self.lbl_total_pen = ft.Text("S/ 0.00", size=28, weight=ft.FontWeight.W_800, color=theme.SUCCESS_DARK)
+        self.lbl_total_usd = ft.Text("$ 0.00", size=18, weight=ft.FontWeight.BOLD, color="#334155")
 
-        self.tabla_carrito = ft.DataTable(
-            column_spacing=18,
-            heading_row_color="#F1F5F9",
-            border_radius=8,
-            border=ft.border.all(1, "#E2E8F0"),
-            data_row_min_height=40,
-            data_row_max_height=54,
-            columns=[
-                ft.DataColumn(ft.Container(ft.Text("ID", color="#475569"), width=30)),
-                ft.DataColumn(ft.Container(ft.Text("Descripción", color="#475569"), width=175)),
-                ft.DataColumn(ft.Text("Pres.", color="#475569")),
-                ft.DataColumn(ft.Text("Empaque", color="#475569")),
-                ft.DataColumn(ft.Text("Cant.", color="#475569")),
-                ft.DataColumn(ft.Text("P. Unit", color="#475569")),
-                ft.DataColumn(ft.Text("Sub (S/)", color="#475569")),
-                ft.DataColumn(ft.Text("Sub ($)", color="#475569")),
-                ft.DataColumn(ft.Container(ft.Text("Acciones", color="#475569"), width=95)),
-            ],
-            rows=[]
+        self.tabla_carrito = theme.style_table(
+            ft.DataTable(
+                column_spacing=16,
+                columns=[
+                    ft.DataColumn(ft.Container(ft.Text("ID", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12), width=30)),
+                    ft.DataColumn(ft.Container(ft.Text("Descripción", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12), width=175)),
+                    ft.DataColumn(ft.Text("Pres.", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Text("Empaque", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Text("Cant.", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Text("P. Unit", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Text("Sub (S/)", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Text("Sub ($)", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12)),
+                    ft.DataColumn(ft.Container(ft.Text("Acciones", color=theme.TEXT_SECONDARY, weight=ft.FontWeight.W_600, size=12), width=95)),
+                ],
+                rows=[]
+            ),
+            min_row_height=42,
+            max_row_height=56,
         )
 
         # 5. Diálogo Surtidor
@@ -1275,7 +1266,7 @@ class PosView(ft.Container):
             **self.estilo_input
         )
         self.input_garantia_adelanto = ft.TextField(
-            label="Garantía en Custodia (Opcional)",
+            label="Garantía en Custodia",
             hint_text="0.00",
             keyboard_type=ft.KeyboardType.NUMBER,
             on_change=self.calcular_vuelto,
@@ -1360,49 +1351,42 @@ class PosView(ft.Container):
             **self.estilo_tarjeta,
             content=ft.Column([
                 ft.Row([
-                    ft.Text("Terminal de Ventas", size=22, weight=ft.FontWeight.W_700, color="#1E293B"),
+                    ft.Text("Terminal de Ventas", size=18, weight=ft.FontWeight.W_700, color=theme.TEXT_PRIMARY),
                     ft.Container(expand=True),
                     self.input_tipo_cambio
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                ft.Divider(color="#E2E8F0", height=20),
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.Divider(color=theme.CARD_BORDER, height=12),
                 ft.ResponsiveRow([
                     self.dropdown_tipo_doc,
                     self.input_dni,
                     self.input_cliente,
                     self.input_celular,
                     self.input_direccion
-                ]),
+                ], spacing=10, run_spacing=10),
                 self.lista_resultados_cliente,
-                ft.Divider(color="#E2E8F0", height=20),
+                ft.Divider(color=theme.CARD_BORDER, height=12),
                 self.fila_categorias,
                 ft.Row([
                     ft.Container(content=self.input_buscar, expand=True),
                     self.switch_precio_caja,
                     self.switch_armar_mix
-                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ], spacing=12, alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 self.chip_grupo_surtido_pos,
                 self.lista_resultados,
-                ft.ResponsiveRow([self.dropdown_empaque, self.input_cantidad, self.dropdown_moneda, self.btn_agregar], alignment=ft.MainAxisAlignment.START),
-                ft.Container(
-                    height=380,
-                    width=float("inf"),
-                    border=ft.border.all(1, "#E2E8F0"),
-                    border_radius=8,
-                    clip_behavior=ft.ClipBehavior.HARD_EDGE,
-                    content=ft.Column(
-                        controls=[self.tabla_carrito],
-                        scroll=ft.ScrollMode.ALWAYS,
-                        expand=True,
-                        auto_scroll=False,
-                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH
-                    )
+                ft.ResponsiveRow(
+                    [self.dropdown_empaque, self.input_cantidad, self.dropdown_moneda, self.btn_agregar],
+                    spacing=10,
+                    run_spacing=10,
+                    alignment=ft.MainAxisAlignment.START,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER
                 ),
+                theme.table_scroll_container(self.tabla_carrito, height=370),
                 ft.ResponsiveRow([self.input_observacion])
-            ])
+            ], spacing=10)
         )
 
         self.input_dias_vigencia = ft.TextField(
-            label="Dias de Vigencia",
+            label="Días de Vigencia",
             value="7",
             keyboard_type=ft.KeyboardType.NUMBER,
             input_filter=ft.NumbersOnlyInputFilter(),
@@ -1414,14 +1398,14 @@ class PosView(ft.Container):
         self.panel_alertas_vencimiento = ft.Container(
             visible=False,
             margin=ft.margin.only(top=8),
-            padding=10,
-            bgcolor="#FEF2F2",
-            border=ft.border.all(1.5, "#DC2626"),
+            padding=12,
+            bgcolor="#FFF7ED",
+            border=ft.border.all(1, "#FED7AA"),
             border_radius=10,
             content=ft.Column([
                 ft.Row([
-                    ft.Icon(ft.icons.NOTIFICATION_IMPORTANT_ROUNDED, color="#DC2626", size=16),
-                    ft.Text("Alertas de Vencimiento (Créditos)", size=12, weight=ft.FontWeight.BOLD, color="#991B1B")
+                    ft.Icon(ft.icons.NOTIFICATION_IMPORTANT_ROUNDED, color="#EA580C", size=16),
+                    ft.Text("Alertas de Vencimiento (Créditos)", size=12, weight=ft.FontWeight.BOLD, color="#9A3412")
                 ], spacing=6),
                 ft.Container(
                     content=self.lista_alertas_vencimiento_ui,
@@ -1443,7 +1427,7 @@ class PosView(ft.Container):
             visible=False,
             padding=8,
             bgcolor="#FEF2F2",
-            border=ft.border.all(1, "#DC2626"),
+            border=ft.border.all(1, "#FCA5A5"),
             border_radius=8,
             content=self.txt_alerta_stock_cobro
         )
@@ -1451,35 +1435,42 @@ class PosView(ft.Container):
         self.panel_derecho = ft.Container(
             **self.estilo_tarjeta,
             content=ft.Column([
-                ft.Text("Resumen", size=18, weight=ft.FontWeight.W_700, color="#1E293B"),
-                ft.Divider(color="#E2E8F0"),
-                ft.Text("Subtotal (S/):", size=13, color="#64748B"),
+                ft.Text("Resumen", size=16, weight=ft.FontWeight.W_700, color=theme.TEXT_PRIMARY),
+                ft.Divider(color=theme.CARD_BORDER, height=10),
+                ft.Row([
+                    ft.Text("Subtotal (S/):", size=13, color=theme.TEXT_SECONDARY),
+                    self.lbl_subtotal_pen_resumen,
+                ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                ft.Divider(color=theme.CARD_BORDER, height=12),
+                ft.Text("TOTAL:", size=12, weight=ft.FontWeight.W_600, color=theme.TEXT_MUTED),
                 self.lbl_total_pen,
-                ft.Container(height=10),
-                ft.Text("Subtotal ($):", size=13, color="#64748B"),
                 self.lbl_total_usd,
-                ft.Divider(color="#E2E8F0"),
+                ft.Container(height=4),
                 self.alerta_stock_insuf_cobro,
                 self._crear_boton_cobrar_ticket(),
-                ft.Divider(color="#E2E8F0"),
-                ft.Text("Cotización / Proforma:", size=12, weight=ft.FontWeight.W_600, color="#64748B"),
+                ft.Divider(color=theme.CARD_BORDER, height=16),
+                ft.Text("Cotización / Proforma", size=12, weight=ft.FontWeight.W_600, color=theme.TEXT_MUTED),
                 self.btn_modo_proforma,
                 self.input_dias_vigencia,
-                ft.ElevatedButton(
-                    "Generar Proforma", icon=ft.icons.DESCRIPTION_OUTLINED,
-                    style=ft.ButtonStyle(bgcolor="#0F172A", color=ft.colors.WHITE, shape=ft.RoundedRectangleBorder(radius=10)),
-                    width=float('inf'), height=46, on_click=self.generar_proforma
+                theme.dark_btn(
+                    "Generar Proforma",
+                    icon=ft.icons.DESCRIPTION_OUTLINED,
+                    height=44,
+                    radius=8,
+                    width=float('inf'),
+                    on_click=self.generar_proforma,
                 ),
                 self.panel_alertas_vencimiento
-            ], spacing=5)
+            ], spacing=8)
         )
 
         self.btn_ir_aperturar_caja = ft.ElevatedButton(
             "Ir a Aperturar Caja",
             icon=ft.icons.LOCK_OPEN_ROUNDED,
             style=ft.ButtonStyle(
-                bgcolor="#DC2626",
+                bgcolor=theme.DANGER_DARK,
                 color=ft.colors.WHITE,
+                elevation=0,
                 shape=ft.RoundedRectangleBorder(radius=8)
             ),
             height=40,
@@ -1489,13 +1480,13 @@ class PosView(ft.Container):
             visible=False,
             padding=ft.padding.symmetric(horizontal=16, vertical=12),
             bgcolor="#FEF2F2",
-            border=ft.border.all(1.5, "#DC2626"),
+            border=ft.border.all(1, "#FCA5A5"),
             border_radius=12,
             content=ft.Row([
-                ft.Icon(ft.icons.LOCK_CLOCK, color="#DC2626", size=26),
+                ft.Icon(ft.icons.LOCK_CLOCK, color=theme.DANGER_DARK, size=24),
                 ft.Text(
                     "CAJA CERRADA: Debe aperturar la caja y definir el Tipo de Cambio antes de realizar ventas",
-                    size=14,
+                    size=13,
                     weight=ft.FontWeight.BOLD,
                     color="#991B1B",
                     expand=True
@@ -1504,15 +1495,15 @@ class PosView(ft.Container):
             ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER)
         )
 
-        self.txt_banner_proforma = ft.Text("", size=14, weight=ft.FontWeight.BOLD, color="#1E3A8A", expand=True)
+        self.txt_banner_proforma = ft.Text("", size=13, weight=ft.FontWeight.BOLD, color="#1E3A8A", expand=True)
         self.banner_proforma_activa = ft.Container(
             visible=False,
             padding=ft.padding.symmetric(horizontal=16, vertical=10),
             bgcolor="#EFF6FF",
-            border=ft.border.all(1.5, "#2563EB"),
+            border=ft.border.all(1, "#93C5FD"),
             border_radius=12,
             content=ft.Row([
-                ft.Icon(ft.icons.SWAP_HORIZ_ROUNDED, color="#2563EB", size=26),
+                ft.Icon(ft.icons.SWAP_HORIZ_ROUNDED, color=theme.PRIMARY, size=24),
                 self.txt_banner_proforma,
                 ft.OutlinedButton(
                     "Actualizar a precios actuales", icon=ft.icons.PRICE_CHANGE_OUTLINED,
@@ -1530,9 +1521,9 @@ class PosView(ft.Container):
             self.banner_caja_cerrada,
             self.banner_proforma_activa,
             ft.ResponsiveRow([
-                ft.Column([self.panel_izquierdo], col={"sm": 12, "md": 12, "lg": 8, "xl": 9}),
-                ft.Column([self.panel_derecho], col={"sm": 12, "md": 12, "lg": 4, "xl": 3})
-            ])
+                ft.Column([self.panel_izquierdo], col={"sm": 12, "md": 8, "lg": 9}),
+                ft.Column([self.panel_derecho], col={"sm": 12, "md": 4, "lg": 3})
+            ], spacing=16, run_spacing=16)
         ], spacing=12, tight=True)
 
         self._renderizar_botones_categorias()
@@ -1543,23 +1534,25 @@ class PosView(ft.Container):
         self.btn_confirmar_venta_modal = ft.ElevatedButton(
             "Confirmar Venta",
             icon=ft.icons.CHECK,
-            bgcolor=ft.colors.GREEN,
+            bgcolor=theme.SUCCESS_DARK,
             color=ft.colors.WHITE,
+            style=ft.ButtonStyle(elevation=0, shape=ft.RoundedRectangleBorder(radius=8)),
             on_click=self.confirmar_y_guardar_venta
         )
         return self.btn_confirmar_venta_modal
 
     def _crear_boton_cobrar_ticket(self):
         self.btn_cobrar_ticket = ft.ElevatedButton(
-            "Cobrar Ticket",
-            icon=ft.icons.PAYMENTS,
+            "Cobrar Ticket (F10)",
+            icon=ft.icons.PAYMENTS_OUTLINED,
             style=ft.ButtonStyle(
-                bgcolor="#3B82F6",
+                bgcolor=theme.PRIMARY,
                 color=ft.colors.WHITE,
+                elevation=0,
                 shape=ft.RoundedRectangleBorder(radius=10)
             ),
             width=float('inf'),
-            height=55,
+            height=48,
             on_click=self.procesar_venta
         )
         return self.btn_cobrar_ticket
@@ -1583,8 +1576,9 @@ class PosView(ft.Container):
         if hasattr(self, "btn_cobrar_ticket"):
             self.btn_cobrar_ticket.disabled = not abierta
             self.btn_cobrar_ticket.style = ft.ButtonStyle(
-                bgcolor="#3B82F6" if abierta else "#94A3B8",
+                bgcolor=theme.PRIMARY if abierta else "#94A3B8",
                 color=ft.colors.WHITE,
+                elevation=0,
                 shape=ft.RoundedRectangleBorder(radius=10)
             )
             self.btn_cobrar_ticket.tooltip = (
@@ -1700,6 +1694,9 @@ class PosView(ft.Container):
         guardado = DataManager.guardar_tipo_cambio(self.input_tipo_cambio.value)
         tc_final = guardado if guardado is not None else float(DataManager.tc_actual)
         self.input_tipo_cambio.value = DataManager.formatear_tc(tc_final)
+        fn_tb = getattr(self.page, "fn_actualizar_topbar", None)
+        if callable(fn_tb):
+            fn_tb(consultar_caja=False, actualizar_pagina=False)
         self.recalcular_carrito_por_tc()
 
     def recalcular_carrito_por_tc(self, e=None, actualizar_pagina: bool = True):
@@ -2339,16 +2336,18 @@ class PosView(ft.Container):
     def _estilo_boton_categoria(self, activo: bool) -> ft.ButtonStyle:
         if activo:
             return ft.ButtonStyle(
-                bgcolor="#E2E8F0",
-                color="#0F172A",
-                side=ft.BorderSide(1.5, "#334155"),
+                bgcolor=theme.PRIMARY,
+                color=ft.colors.WHITE,
+                elevation=0,
+                side=ft.BorderSide(1, theme.PRIMARY),
                 shape=ft.RoundedRectangleBorder(radius=8),
                 padding=ft.padding.symmetric(horizontal=14, vertical=6)
             )
         return ft.ButtonStyle(
-            bgcolor=ft.colors.TRANSPARENT,
-            color="#475569",
-            side=ft.BorderSide(1, "#CBD5E1"),
+            bgcolor=theme.CARD_BG,
+            color=theme.TEXT_SECONDARY,
+            elevation=0,
+            side=ft.BorderSide(1, theme.CARD_BORDER),
             shape=ft.RoundedRectangleBorder(radius=8),
             padding=ft.padding.symmetric(horizontal=14, vertical=6)
         )
@@ -2584,6 +2583,8 @@ class PosView(ft.Container):
     def actualizar_totales(self, actualizar_pagina: bool = True):
         t_pen = sum(self._leer_monto_celda(row.cells[6]) for row in self.tabla_carrito.rows)
         t_usd = sum(self._leer_monto_celda(row.cells[7]) for row in self.tabla_carrito.rows)
+        if hasattr(self, "lbl_subtotal_pen_resumen"):
+            self.lbl_subtotal_pen_resumen.value = f"S/ {t_pen:.2f}"
         self.lbl_total_pen.value = f"S/ {t_pen:.2f}"
         self.lbl_total_usd.value = f"$ {t_usd:.2f}"
         try:
@@ -3486,9 +3487,11 @@ class PosView(ft.Container):
         )
         self.btn_modo_proforma.icon = ft.icons.TOGGLE_ON if activo else ft.icons.TOGGLE_OFF
         self.btn_modo_proforma.style = ft.ButtonStyle(
-            bgcolor="#B45309" if activo else "#E2E8F0",
+            bgcolor="#B45309" if activo else "#F8FAFC",
             color=ft.colors.WHITE if activo else "#334155",
-            shape=ft.RoundedRectangleBorder(radius=10)
+            elevation=0,
+            side=None if activo else ft.BorderSide(1, theme.INPUT_BORDER),
+            shape=ft.RoundedRectangleBorder(radius=8)
         )
         self.btn_modo_proforma.tooltip = (
             "Activo: puedes cotizar productos sin stock. El cobro de ventas sigue bloqueado si falta stock."
@@ -3632,10 +3635,10 @@ class PosView(ft.Container):
             on_change=self._actualizar_texto_fecha_limite_pf
         )
         self.dlg_pf_lbl_fecha = ft.Text("", size=12, color="#475569", weight=ft.FontWeight.W_600)
-        self.dlg_pf_dni = ft.TextField(label="DNI / RUC (opcional)", value=(self.input_dni.value or ""), dense=True)
-        self.dlg_pf_nombre = ft.TextField(label="Nombre / Razón Social (opcional)", value=(self.input_cliente.value or ""), dense=True)
-        self.dlg_pf_cel = ft.TextField(label="Celular (opcional)", value=(self.input_celular.value or ""), dense=True)
-        self.dlg_pf_dir = ft.TextField(label="Dirección (opcional)", value=(self.input_direccion.value or ""), dense=True)
+        self.dlg_pf_dni = ft.TextField(label="DNI / RUC", value=(self.input_dni.value or ""), dense=True)
+        self.dlg_pf_nombre = ft.TextField(label="Nombre / Razón Social", value=(self.input_cliente.value or ""), dense=True)
+        self.dlg_pf_cel = ft.TextField(label="Celular", value=(self.input_celular.value or ""), dense=True)
+        self.dlg_pf_dir = ft.TextField(label="Dirección", value=(self.input_direccion.value or ""), dense=True)
         self._actualizar_texto_fecha_limite_pf()
 
         aviso_sin_stock = ft.Container(

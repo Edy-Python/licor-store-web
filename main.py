@@ -27,11 +27,14 @@ logging.getLogger("flet_runtime").setLevel(logging.WARNING)
 from database import (
     inicializar_tablas,
     obtener_cursor,
+    obtener_caja_abierta,
     MODO_LOCAL,
     hash_password,
     verify_password,
     es_hash_sha256_legado,
 )
+from time_service import ahora_local
+import ui_theme as theme
 from views import DataManager, PosView, InventarioView, ReportesView, CajasView, ConfigView, ComprasView
 
 logger = logging.getLogger("likio.auth")
@@ -89,8 +92,8 @@ def main(page: ft.Page):
     }
     page.theme = ft.Theme(font_family="Inter")
     page.theme_mode = ft.ThemeMode.LIGHT 
-    page.padding = 0 
-    page.bgcolor = "#F8FAFC"
+    page.padding = 0
+    page.bgcolor = theme.CANVAS_BG
 
     # -------------------------------------------------------------
     # 1. DIÁLOGO DE SEGURIDAD (Autorización de Administrador)
@@ -156,20 +159,152 @@ def main(page: ft.Page):
     sufijo_modo = " [PRUEBAS LOCAL]" if MODO_LOCAL else ""
     page.title = f"{nombre_tienda} - Sistema de Gestión{sufijo_modo}"
 
-    lbl_nombre_tienda_menu = ft.Text(nombre_tienda, color="#F8FAFC", weight=ft.FontWeight.BOLD, size=20)
-    lbl_nombre_tienda_login = ft.Text(nombre_tienda, size=26, weight=ft.FontWeight.W_800, color="#1E293B")
+    lbl_nombre_tienda_menu = ft.Text(
+        nombre_tienda,
+        color=ft.colors.WHITE,
+        weight=ft.FontWeight.BOLD,
+        size=18,
+        expand=True,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+    lbl_nombre_tienda_login = ft.Text(nombre_tienda, size=26, weight=ft.FontWeight.W_800, color=theme.TEXT_PRIMARY)
+
+    TITULOS_MODULOS = {
+        "Ventas": "Terminal de Ventas",
+        "Cajas": "Gestión Financiera y Cajas",
+        "Inventario": "Gestión de Inventario y Logística",
+        "Compras / Ingresos": "Compras / Ingresos de Mercadería",
+        "Reportes": "Centro de Reportes y Analítica",
+        "Configuración": "Configuración del Sistema",
+    }
+    estado_nav = {"vista_actual": "Ventas"}
+
+    # Controles dinámicos de la barra superior global
+    lbl_titulo_modulo = ft.Text(
+        TITULOS_MODULOS["Ventas"],
+        size=20,
+        weight=ft.FontWeight.BOLD,
+        color=theme.TEXT_PRIMARY,
+        max_lines=1,
+        overflow=ft.TextOverflow.ELLIPSIS,
+    )
+    lbl_pill_tc = ft.Text(
+        f"Tipo de Cambio (TC): {DataManager.formatear_tc(DataManager.tc_actual)}",
+        size=12,
+        weight=ft.FontWeight.W_600,
+        color=theme.TEXT_PRIMARY,
+        no_wrap=True,
+    )
+    lbl_pill_cajero = ft.Text(
+        "Cajero: -",
+        size=12,
+        weight=ft.FontWeight.W_600,
+        color=theme.TEXT_PRIMARY,
+        no_wrap=True,
+    )
+    ico_pill_caja = ft.Icon(ft.icons.LOCK_CLOCK, size=14, color="#B45309")
+    lbl_pill_caja = ft.Text(
+        "Caja Cerrada",
+        size=12,
+        weight=ft.FontWeight.BOLD,
+        color="#B45309",
+        no_wrap=True,
+    )
+    pill_caja = ft.Container(
+        content=ft.Row(
+            [ico_pill_caja, lbl_pill_caja],
+            spacing=5,
+            tight=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        bgcolor="#FEF3C7",
+        border=ft.border.all(1, "#FCD34D"),
+        border_radius=20,
+        padding=ft.padding.symmetric(horizontal=10, vertical=5),
+    )
+    lbl_pill_hora = ft.Text(
+        ahora_local().strftime("%d/%m/%Y %H:%M"),
+        size=12,
+        weight=ft.FontWeight.W_500,
+        color=theme.TEXT_SECONDARY,
+        no_wrap=True,
+    )
+
+    def _pill_neutral(icono, lbl_ctrl):
+        return ft.Container(
+            content=ft.Row(
+                [ft.Icon(icono, size=14, color=theme.TEXT_MUTED), lbl_ctrl],
+                spacing=6,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            bgcolor="#F8FAFC",
+            border=ft.border.all(1, theme.CARD_BORDER),
+            border_radius=20,
+            padding=ft.padding.symmetric(horizontal=10, vertical=5),
+        )
+
+    pill_tc = _pill_neutral(ft.icons.CURRENCY_EXCHANGE, lbl_pill_tc)
+    pill_cajero = _pill_neutral(ft.icons.PERSON_OUTLINE, lbl_pill_cajero)
+    pill_hora = _pill_neutral(ft.icons.SCHEDULE, lbl_pill_hora)
+
+    def actualizar_topbar(nombre_modulo=None, consultar_caja=True, actualizar_pagina=False):
+        if nombre_modulo:
+            estado_nav["vista_actual"] = nombre_modulo
+            lbl_titulo_modulo.value = TITULOS_MODULOS.get(nombre_modulo, nombre_modulo)
+
+        lbl_pill_tc.value = f"Tipo de Cambio (TC): {DataManager.formatear_tc(DataManager.tc_actual)}"
+        cajero_nom = (getattr(page, "nombre_usuario", None) or "-").strip().upper()
+        lbl_pill_cajero.value = f"Cajero: {cajero_nom}"
+        lbl_pill_hora.value = ahora_local().strftime("%d/%m/%Y %H:%M")
+
+        caja_info = None
+        if consultar_caja:
+            try:
+                caja_info = obtener_caja_abierta()
+            except Exception:
+                caja_info = getattr(vista_pos, "caja_abierta_actual", None)
+        else:
+            caja_info = getattr(vista_pos, "caja_abierta_actual", None)
+
+        if caja_info:
+            id_c = int(caja_info.get("id_cierre", 0) or 0)
+            lbl_pill_caja.value = f"Turno CC-{id_c:05d} (Abierta)" if id_c else "Caja Abierta"
+            lbl_pill_caja.color = "#047857"
+            ico_pill_caja.name = ft.icons.CHECK_CIRCLE_OUTLINE
+            ico_pill_caja.color = "#047857"
+            pill_caja.bgcolor = "#DCFCE7"
+            pill_caja.border = ft.border.all(1, "#86EFAC")
+        else:
+            lbl_pill_caja.value = "Caja Cerrada"
+            lbl_pill_caja.color = "#B45309"
+            ico_pill_caja.name = ft.icons.LOCK_CLOCK
+            ico_pill_caja.color = "#B45309"
+            pill_caja.bgcolor = "#FEF3C7"
+            pill_caja.border = ft.border.all(1, "#FCD34D")
+
+        if actualizar_pagina:
+            page.update()
+
+    page.fn_actualizar_topbar = actualizar_topbar
 
     def actualizar_nombre_negocio_ui(nuevo_nombre: str):
         nom_upper = (nuevo_nombre or "LIKIO STORE").strip().upper()
         lbl_nombre_tienda_menu.value = nom_upper
         lbl_nombre_tienda_login.value = nom_upper
         page.title = f"{nom_upper} - Sistema de Gestión{sufijo_modo}"
+        actualizar_topbar(consultar_caja=False, actualizar_pagina=False)
         page.update()
+
+    def _al_cambiar_estado_caja():
+        vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        actualizar_topbar(consultar_caja=False, actualizar_pagina=True)
 
     vista_cajas = CajasView(
         page,
         fn_solicitar_password=solicitar_password,
-        fn_al_cambiar_estado_caja=lambda: vista_pos.verificar_estado_caja(actualizar_pagina=True),
+        fn_al_cambiar_estado_caja=_al_cambiar_estado_caja,
     )
     vista_inventario = InventarioView(
         page,
@@ -199,17 +334,34 @@ def main(page: ft.Page):
         "Configuración": vista_config
     }
 
+    botones_menu = {}
+
+    def actualizar_sidebar_activo(nombre_activo: str):
+        estado_nav["vista_actual"] = nombre_activo
+        for nom_item, ctrl_item in botones_menu.items():
+            activo = (nom_item == nombre_activo)
+            ctrl_item.bgcolor = theme.SIDEBAR_ACTIVE if activo else ft.colors.TRANSPARENT
+            icono_ctrl = ctrl_item.content.controls[0]
+            texto_ctrl = ctrl_item.content.controls[1]
+            icono_ctrl.color = ft.colors.WHITE if activo else theme.SIDEBAR_INACTIVE
+            texto_ctrl.color = ft.colors.WHITE if activo else theme.SIDEBAR_INACTIVE
+            texto_ctrl.weight = ft.FontWeight.W_600 if activo else ft.FontWeight.W_500
+
     def volver_a_ventas():
         for nombre, vista in vistas.items():
             vista.visible = (nombre == "Ventas")
+        actualizar_sidebar_activo("Ventas")
         vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
         vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        actualizar_topbar("Ventas", consultar_caja=False, actualizar_pagina=False)
         page.update()
 
     def ir_a_aperturar_caja():
         DataManager.flush_tc_pendiente()
         for nombre, vista in vistas.items():
             vista.visible = (nombre == "Cajas")
+        actualizar_sidebar_activo("Cajas")
+        actualizar_topbar("Cajas", consultar_caja=True, actualizar_pagina=False)
         vista_cajas.ir_a_apertura_directa()
         page.update()
 
@@ -218,8 +370,10 @@ def main(page: ft.Page):
         DataManager.flush_tc_pendiente()
         for nombre, vista in vistas.items():
             vista.visible = (nombre == "Ventas")
+        actualizar_sidebar_activo("Ventas")
         vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
         vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        actualizar_topbar("Ventas", consultar_caja=False, actualizar_pagina=False)
         page.update()
         vista_pos.cargar_proforma_en_carrito(id_pf)
 
@@ -236,21 +390,30 @@ def main(page: ft.Page):
         # Iterar sobre las vistas: ocultar todas y encender únicamente la elegida
         for nombre, vista in vistas.items():
             vista.visible = (nombre == nombre_boton)
+        actualizar_sidebar_activo(nombre_boton)
         
         # Disparar actualización inicial según la vista seleccionada (usando caché en memoria para Ventas e Inventario)
         if nombre_boton == "Ventas":
             vista_pos.cargar_categorias_dinamicas(forzar_bd=False)
             vista_pos.verificar_estado_caja(actualizar_pagina=False)
+            actualizar_topbar(nombre_boton, consultar_caja=False, actualizar_pagina=False)
         elif nombre_boton == "Inventario":
             vista_inventario.cargar_datos_inventario(recargar_bd=False, actualizar_ui=False)
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
         elif nombre_boton == "Compras / Ingresos":
             vista_compras.iniciar()
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
         elif nombre_boton == "Reportes":
             vista_reportes.refrescar_datos()
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
         elif nombre_boton == "Cajas":
             vista_cajas.refrescar_datos()
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
         elif nombre_boton == "Configuración":
             vista_config.iniciar()
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
+        else:
+            actualizar_topbar(nombre_boton, consultar_caja=True, actualizar_pagina=False)
             
         page.update()
 
@@ -263,6 +426,10 @@ def main(page: ft.Page):
         if not es_admin:
             for nombre, vista in vistas.items():
                 vista.visible = (nombre == "Ventas")
+            actualizar_sidebar_activo("Ventas")
+            actualizar_topbar("Ventas", consultar_caja=False, actualizar_pagina=False)
+        else:
+            actualizar_sidebar_activo(estado_nav["vista_actual"])
         page.update()
 
     # -------------------------------------------------------------
@@ -272,73 +439,135 @@ def main(page: ft.Page):
         menu_lateral.visible = not menu_lateral.visible
         page.update()
 
-    def crear_boton_menu(texto, icono, funcion_click, es_peligro=False):
-        color_icono = ft.colors.RED_400 if es_peligro else "#94A3B8"
-        color_texto = ft.colors.RED_400 if es_peligro else "#F8FAFC"
+    def _on_hover_menu(e):
+        nombre_item = e.control.data
+        es_peligro = (nombre_item == "Cerrar Sesión")
+        if not es_peligro and nombre_item == estado_nav["vista_actual"]:
+            return
+        e.control.bgcolor = theme.SIDEBAR_HOVER if e.data == "true" else ft.colors.TRANSPARENT
+        try:
+            e.control.update()
+        except Exception:
+            pass
 
-        return ft.Container(
+    def crear_boton_menu(texto, icono, funcion_click, es_peligro=False):
+        activo_ini = (not es_peligro and texto == estado_nav["vista_actual"])
+        color_icono = theme.SIDEBAR_LOGOUT if es_peligro else (ft.colors.WHITE if activo_ini else theme.SIDEBAR_INACTIVE)
+        color_texto = theme.SIDEBAR_LOGOUT if es_peligro else (ft.colors.WHITE if activo_ini else theme.SIDEBAR_INACTIVE)
+
+        ctrl_btn = ft.Container(
             content=ft.Row(
                 controls=[
-                    ft.Icon(icono, color=color_icono, size=22),
-                    ft.Text(texto, color=color_texto, weight=ft.FontWeight.W_500, size=15),
+                    ft.Icon(icono, color=color_icono, size=20),
+                    ft.Text(
+                        texto,
+                        color=color_texto,
+                        weight=ft.FontWeight.W_600 if activo_ini else ft.FontWeight.W_500,
+                        size=14,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                        expand=True,
+                    ),
                 ],
-                spacing=15,
+                spacing=12,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            padding=ft.padding.symmetric(horizontal=15, vertical=12), 
+            padding=ft.padding.symmetric(horizontal=14, vertical=11),
+            bgcolor=theme.SIDEBAR_ACTIVE if activo_ini else ft.colors.TRANSPARENT,
             border_radius=10,
-            ink=True,       
-            data=texto,        
+            ink=True,
+            data=texto,
             on_click=funcion_click,
+            on_hover=_on_hover_menu,
         )
+        if not es_peligro:
+            botones_menu[texto] = ctrl_btn
+        return ctrl_btn
 
     menu_lateral = ft.Container(
-        width=240,
-        bgcolor="#1E293B",
-        padding=20, 
-        border_radius=ft.border_radius.only(top_right=20, bottom_right=20),
-        shadow=ft.BoxShadow(blur_radius=15, color=ft.colors.with_opacity(0.1, ft.colors.BLACK), offset=ft.Offset(5, 0)),
+        width=220,
+        bgcolor=theme.SIDEBAR_BG,
+        padding=ft.padding.symmetric(horizontal=14, vertical=18),
         content=ft.Column([
             ft.Container(
                 content=ft.Row([
-                    ft.Icon(ft.icons.LOCAL_BAR, color="#38BDF8", size=28),
+                    ft.Icon(ft.icons.LOCAL_BAR, color=theme.SKY_ACCENT, size=26),
                     lbl_nombre_tienda_menu
-                ]),
-                margin=ft.margin.only(bottom=10)
+                ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                padding=ft.padding.symmetric(horizontal=6, vertical=6),
+                margin=ft.margin.only(bottom=8)
             ),
-            ft.Divider(color="#334155", height=20),
+            ft.Divider(color="#1E293B", height=14),
             
             crear_boton_menu("Ventas", ft.icons.POINT_OF_SALE_ROUNDED, cambiar_vista),
             crear_boton_menu("Cajas", ft.icons.ACCOUNT_BALANCE_WALLET_ROUNDED, cambiar_vista),
             crear_boton_menu("Inventario", ft.icons.INVENTORY_2_ROUNDED, cambiar_vista),
-            crear_boton_menu("Compras / Ingresos", ft.icons.LOCAL_SHIPPING, cambiar_vista),
-            crear_boton_menu("Reportes", ft.icons.INSERT_CHART_ROUNDED, cambiar_vista),
-            crear_boton_menu("Configuración", ft.icons.SETTINGS_ROUNDED, cambiar_vista),
+            crear_boton_menu("Compras / Ingresos", ft.icons.LOCAL_SHIPPING_OUTLINED, cambiar_vista),
+            crear_boton_menu("Reportes", ft.icons.INSERT_CHART_OUTLINED, cambiar_vista),
+            crear_boton_menu("Configuración", ft.icons.SETTINGS_OUTLINED, cambiar_vista),
             
-            ft.Divider(color="#334155", height=20),
+            ft.Container(expand=True),
+            ft.Divider(color="#1E293B", height=14),
             crear_boton_menu("Cerrar Sesión", ft.icons.EXIT_TO_APP_ROUNDED, lambda e: cerrar_sesion(e), es_peligro=True)
-        ], spacing=5)
+        ], spacing=4)
     )
 
-    boton_hamburguesa = ft.IconButton(icon=ft.icons.MENU, icon_size=30, on_click=toggle_menu)
+    boton_hamburguesa = ft.IconButton(
+        icon=ft.icons.MENU_ROUNDED,
+        icon_size=22,
+        icon_color=theme.TEXT_SECONDARY,
+        tooltip="Mostrar / ocultar menú lateral",
+        on_click=toggle_menu,
+    )
+
+    topbar_global = ft.Container(
+        height=58,
+        bgcolor=theme.CARD_BG,
+        padding=ft.padding.symmetric(horizontal=24, vertical=0),
+        border=ft.border.only(bottom=ft.border.BorderSide(1, theme.CARD_BORDER)),
+        content=ft.Row([
+            ft.Row([
+                boton_hamburguesa,
+                lbl_titulo_modulo,
+            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Container(expand=True),
+            ft.Row(
+                [pill_tc, pill_cajero, pill_caja, pill_hora],
+                spacing=8,
+                scroll=ft.ScrollMode.AUTO,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
+    )
 
     # -------------------------------------------------------------
     # 5. LAYOUT PRINCIPAL (DASHBOARD)
     # -------------------------------------------------------------
+    contenedor_vistas = ft.Container(
+        expand=True,
+        bgcolor=theme.CANVAS_BG,
+        padding=ft.padding.symmetric(horizontal=20, vertical=16),
+        content=ft.Column([
+            vista_pos,
+            vista_cajas,
+            vista_inventario,
+            vista_compras,
+            vista_reportes,
+            vista_config
+        ], expand=True, scroll=ft.ScrollMode.AUTO, spacing=0, tight=True),
+    )
+
     area_derecha = ft.Column([
-        ft.Row([boton_hamburguesa]),
-        vista_pos,
-        vista_cajas,
-        vista_inventario,
-        vista_compras,
-        vista_reportes,
-        vista_config
-    ], expand=True, scroll=ft.ScrollMode.AUTO, spacing=0, tight=True)
+        topbar_global,
+        contenedor_vistas,
+    ], expand=True, spacing=0)
 
     vista_dashboard = ft.Row(
         [menu_lateral, area_derecha],
         visible=False,
         expand=True,
-        vertical_alignment=ft.CrossAxisAlignment.START
+        spacing=0,
+        vertical_alignment=ft.CrossAxisAlignment.STRETCH
     )
 
     # -------------------------------------------------------------
@@ -432,37 +661,34 @@ def main(page: ft.Page):
         vista_dashboard.visible = True
         aplicar_permisos_usuario()
         vista_cajas.actualizar_estado_turno_ui(actualizar_pagina=False)
-        vista_pos.verificar_estado_caja(actualizar_pagina=True)
+        vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        actualizar_topbar(estado_nav["vista_actual"], consultar_caja=False, actualizar_pagina=True)
 
     btn_login = ft.ElevatedButton(
-        "Iniciar Sesión", 
+        "Iniciar Sesión",
         icon=ft.icons.LOGIN_ROUNDED,
         style=ft.ButtonStyle(
-            bgcolor="#3B82F6",
-            color=ft.colors.WHITE, 
+            bgcolor=theme.PRIMARY,
+            color=ft.colors.WHITE,
+            elevation=0,
             shape=ft.RoundedRectangleBorder(radius=8)
-        ), 
-        width=320, 
-        height=50, 
+        ),
+        width=320,
+        height=48,
         on_click=iniciar_sesion
     )
 
     tarjeta_login = ft.Container(
-        padding=ft.padding.only(left=40, right=40, top=45, bottom=45),
-        bgcolor=ft.colors.WHITE,
+        padding=ft.padding.only(left=40, right=40, top=42, bottom=42),
+        bgcolor=theme.CARD_BG,
         border_radius=16,
-        border=ft.border.all(1, "#E2E8F0"),
-        shadow=ft.BoxShadow(
-            spread_radius=0,
-            blur_radius=30,
-            color=ft.colors.with_opacity(0.06, ft.colors.BLACK),
-            offset=ft.Offset(0, 15)
-        ),
+        border=ft.border.all(1, theme.CARD_BORDER),
+        shadow=theme.card_shadow(),
         content=ft.Column([
-            ft.Icon(ft.icons.LOCAL_BAR, size=60, color="#38BDF8"),
+            ft.Icon(ft.icons.LOCAL_BAR, size=56, color=theme.SKY_ACCENT),
             lbl_nombre_tienda_login,
-            ft.Text("Ingresa tus credenciales para continuar", color="#64748B", size=13),
-            ft.Divider(color=ft.colors.TRANSPARENT, height=20),
+            ft.Text("Ingresa tus credenciales para continuar", color=theme.TEXT_MUTED, size=13),
+            ft.Divider(color=ft.colors.TRANSPARENT, height=18),
             input_usuario,
             input_password,
             ft.Divider(color=ft.colors.TRANSPARENT, height=10),
@@ -474,7 +700,7 @@ def main(page: ft.Page):
         expand=True,
         content=tarjeta_login,
         alignment=ft.Alignment(0, 0),
-        bgcolor="#F8FAFC"
+        bgcolor=theme.CANVAS_BG
     )
 
     # -------------------------------------------------------------
@@ -511,6 +737,7 @@ def main(page: ft.Page):
         aplicar_permisos_usuario()
         vista_cajas.actualizar_estado_turno_ui(actualizar_pagina=False)
         vista_pos.verificar_estado_caja(actualizar_pagina=False)
+        actualizar_topbar(estado_nav["vista_actual"], consultar_caja=False, actualizar_pagina=False)
     else:
         _limpiar_storage_sesion(page)
         page.id_usuario = None

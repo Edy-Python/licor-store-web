@@ -5,6 +5,24 @@ import os
 import secrets
 from database import obtener_cursor, hash_password, verify_password
 from time_service import ahora_local
+from ui_theme import (
+    CANVAS_BG,
+    CARD_BORDER,
+    DANGER,
+    PRIMARY,
+    TABLE_HEADER_BG,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    card_container,
+    primary_btn,
+    section_header,
+    status_pill,
+    style_input,
+    style_table,
+    style_tabs,
+    table_scroll_container,
+)
 from .pos_view import DataManager
 
 logger = logging.getLogger("likio.config")
@@ -16,11 +34,11 @@ class ConfigView(ft.Container):
         self.fn_actualizar_nombre_negocio = fn_actualizar_nombre_negocio
         self.visible = False
         
-        self.padding = 25
-        self.bgcolor = ft.colors.WHITE
-        self.border_radius = 16
-        self.border = ft.border.all(1, "#E2E8F0")
-        self.shadow = ft.BoxShadow(spread_radius=0, blur_radius=25, color=ft.colors.with_opacity(0.04, ft.colors.BLACK), offset=ft.Offset(0, 8))
+        self.padding = 20
+        self.bgcolor = CANVAS_BG
+        self.border_radius = 0
+        self.border = None
+        self.shadow = None
         
         self.construir_interfaz()
 
@@ -130,10 +148,24 @@ class ConfigView(ft.Container):
                 cursor.execute("SELECT id, nombre, email, rol FROM usuarios")
                 for fila in cursor.fetchall():
                     id_u, nom, email, rol = fila
-                    btn_borrar = ft.IconButton(ft.icons.DELETE, icon_color=ft.colors.RED, on_click=lambda e, i=id_u: self.borrar_usuario(i))
-                    if rol == "admin": btn_borrar.disabled = True 
+                    btn_borrar = ft.IconButton(
+                        ft.icons.DELETE_OUTLINE,
+                        icon_color=DANGER,
+                        icon_size=18,
+                        tooltip="Eliminar usuario",
+                        on_click=lambda e, i=id_u: self.borrar_usuario(i),
+                    )
+                    if rol == "admin": btn_borrar.disabled = True
+                    rol_pill = (
+                        status_pill(rol.upper(), bg="#EFF6FF", fg=PRIMARY, border_color="#BFDBFE")
+                        if rol == "admin"
+                        else status_pill(rol.upper(), bg="#F1F5F9", fg=TEXT_SECONDARY, border_color=CARD_BORDER)
+                    )
                     self.tabla_usuarios.rows.append(ft.DataRow(cells=[
-                        ft.DataCell(ft.Text(nom)), ft.DataCell(ft.Text(email)), ft.DataCell(ft.Text(rol.upper())), ft.DataCell(btn_borrar)
+                        ft.DataCell(ft.Text(nom, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY, size=12)),
+                        ft.DataCell(ft.Text(email, color=TEXT_SECONDARY, size=12)),
+                        ft.DataCell(rol_pill),
+                        ft.DataCell(btn_borrar),
                     ]))
             self.page.update()
         except Exception as ex: print(ex)
@@ -290,106 +322,459 @@ class ConfigView(ft.Container):
         self.page.update()
 
     def construir_interfaz(self):
+        def _campo(etiqueta: str, control: ft.Control, col=None) -> ft.Column:
+            return ft.Column(
+                [
+                    ft.Text(
+                        etiqueta,
+                        size=12,
+                        weight=ft.FontWeight.W_500,
+                        color=TEXT_SECONDARY,
+                    ),
+                    control,
+                ],
+                spacing=6,
+                tight=True,
+                col=col,
+            )
+
+        def _item_info(icono, texto: str) -> ft.Row:
+            return ft.Row(
+                [
+                    ft.Container(
+                        content=ft.Icon(icono, size=16, color=TEXT_MUTED),
+                        width=30,
+                        height=30,
+                        bgcolor=TABLE_HEADER_BG,
+                        border=ft.border.all(1, CARD_BORDER),
+                        border_radius=8,
+                        alignment=ft.alignment.center,
+                    ),
+                    ft.Text(
+                        texto,
+                        size=12,
+                        color=TEXT_SECONDARY,
+                        expand=True,
+                    ),
+                ],
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+
+        def _tab_item(icono, titulo: str) -> ft.Tab:
+            return ft.Tab(
+                tab_content=ft.Row(
+                    [
+                        ft.Icon(icono, size=16),
+                        ft.Text(titulo, size=13, weight=ft.FontWeight.W_600),
+                    ],
+                    spacing=6,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            )
+
         # Campos de configuración del negocio
-        self.input_conf_nombre = ft.TextField(label="Nombre Comercial", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_ruc = ft.TextField(label="RUC", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_dir = ft.TextField(label="Dirección Principal", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_ref = ft.TextField(label="Referencia (Ubicación)", hint_text="Ej: Frente a la plaza / Costado del Banco", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_tel = ft.TextField(label="Teléfono", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_msg = ft.TextField(label="Mensaje final del ticket", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_conf_tc = ft.TextField(
-            label="Tipo de Cambio Vigente (S/)",
-            value=DataManager.formatear_tc(DataManager.tc_actual),
-            hint_text="Ej: 3.750",
-            keyboard_type=ft.KeyboardType.NUMBER,
-            height=42,
-            dense=True,
-            text_size=13,
-            col={"sm": 12, "md": 6},
-            on_change=self.al_cambiar_tc_config_memoria,
-            on_blur=self.persistir_tc_config_rapido,
-            on_submit=self.persistir_tc_config_rapido
+        self.input_conf_nombre = style_input(ft.TextField(hint_text="Nombre comercial del negocio"))
+        self.input_conf_ruc = style_input(ft.TextField(hint_text="Ej: 20601234567"))
+        self.input_conf_dir = style_input(ft.TextField(hint_text="Dirección principal"))
+        self.input_conf_ref = style_input(
+            ft.TextField(
+                hint_text="Ej: Frente a la plaza / Costado del Banco",
+            )
         )
-        
-        self.tab_negocio = ft.Container(
-            padding=20,
-            visible=True,
-            content=ft.Column([
-                ft.Text("Información para Tickets y Recibos", weight=ft.FontWeight.BOLD, size=16),
-                ft.ResponsiveRow([self.input_conf_nombre, self.input_conf_ruc]),
-                ft.ResponsiveRow([self.input_conf_dir, self.input_conf_ref]),
-                ft.ResponsiveRow([self.input_conf_tel, self.input_conf_msg]),
-                ft.ResponsiveRow([self.input_conf_tc]),
-                ft.ElevatedButton("Guardar Cambios", bgcolor=ft.colors.GREEN, color=ft.colors.WHITE, on_click=self.guardar_datos_negocio)
-            ], spacing=15)
+        self.input_conf_tel = style_input(ft.TextField(hint_text="Ej: +51 999 999 999"))
+        self.input_conf_msg = style_input(ft.TextField(hint_text="Ej: ¡Gracias por su preferencia!"))
+        self.input_conf_tc = style_input(
+            ft.TextField(
+                value=DataManager.formatear_tc(DataManager.tc_actual),
+                hint_text="Ej: 3.750",
+                keyboard_type=ft.KeyboardType.NUMBER,
+                on_change=self.al_cambiar_tc_config_memoria,
+                on_blur=self.persistir_tc_config_rapido,
+                on_submit=self.persistir_tc_config_rapido,
+            )
         )
 
-        self.tabla_usuarios = ft.DataTable(
-            columns=[ft.DataColumn(ft.Text("Nombre")), ft.DataColumn(ft.Text("Correo")), ft.DataColumn(ft.Text("Rol")), ft.DataColumn(ft.Text("Acciones"))], rows=[]
+        card_identidad = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Datos Generales del Negocio",
+                        icon=ft.icons.STORE_OUTLINED,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    ft.ResponsiveRow(
+                        [
+                            _campo("Nombre Comercial", self.input_conf_nombre, col={"xs": 12, "sm": 6}),
+                            _campo("RUC", self.input_conf_ruc, col={"xs": 12, "sm": 6}),
+                            _campo("Dirección Principal", self.input_conf_dir, col={"xs": 12, "sm": 6}),
+                            _campo("Teléfono", self.input_conf_tel, col={"xs": 12, "sm": 6}),
+                            _campo("Referencia (Ubicación)", self.input_conf_ref, col={"xs": 12}),
+                        ],
+                        spacing=12,
+                        run_spacing=12,
+                    ),
+                ],
+                spacing=14,
+            ),
         )
-        self.input_usr_nom = ft.TextField(label="Nombre", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_usr_email = ft.TextField(label="Correo Electrónico", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.input_usr_pass = ft.TextField(label="Contraseña", password=True, can_reveal_password=True, height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        self.drop_usr_rol = ft.Dropdown(label="Rol", options=[ft.dropdown.Option("admin"), ft.dropdown.Option("vendedor")], value="vendedor", height=42, dense=True, text_size=13, col={"sm": 12, "md": 6})
-        
+
+        card_contacto_tc = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Ticket y Tipo de Cambio",
+                        icon=ft.icons.RECEIPT_LONG_OUTLINED,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    _campo("Tipo de Cambio (TC) Vigente (S/)", self.input_conf_tc),
+                    _campo("Texto al Pie del Ticket", self.input_conf_msg),
+                    ft.Container(
+                        bgcolor=TABLE_HEADER_BG,
+                        border=ft.border.all(1, CARD_BORDER),
+                        border_radius=8,
+                        padding=12,
+                        content=ft.Row(
+                            [
+                                ft.Icon(ft.icons.INFO_OUTLINE, size=16, color=TEXT_MUTED),
+                                ft.Text(
+                                    "Estos datos se imprimen en comprobantes y definen el tipo de cambio vigente.",
+                                    size=12,
+                                    color=TEXT_MUTED,
+                                    expand=True,
+                                ),
+                            ],
+                            spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ),
+                ],
+                spacing=14,
+            ),
+        )
+
+        barra_guardar_negocio = card_container(
+            padding=ft.padding.symmetric(horizontal=18, vertical=12),
+            content=ft.Row(
+                [
+                    ft.Text(
+                        "Los cambios se aplican de inmediato en comprobantes y en todo el sistema.",
+                        size=12,
+                        color=TEXT_MUTED,
+                    ),
+                    primary_btn(
+                        "Guardar Cambios",
+                        icon=ft.icons.CHECK,
+                        on_click=self.guardar_datos_negocio,
+                    ),
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                wrap=True,
+                run_spacing=10,
+            ),
+        )
+
+        self.tab_negocio = ft.Container(
+            padding=ft.padding.only(top=2),
+            visible=True,
+            content=ft.Column(
+                [
+                    ft.ResponsiveRow(
+                        [card_identidad, card_contacto_tc],
+                        spacing=16,
+                        run_spacing=16,
+                    ),
+                    barra_guardar_negocio,
+                ],
+                spacing=16,
+            ),
+        )
+
+        self.tabla_usuarios = style_table(
+            ft.DataTable(
+                columns=[
+                    ft.DataColumn(ft.Text("Nombre")),
+                    ft.DataColumn(ft.Text("Correo")),
+                    ft.DataColumn(ft.Text("Rol")),
+                    ft.DataColumn(ft.Text("Acciones")),
+                ],
+                rows=[],
+            )
+        )
+        self.input_usr_nom = style_input(ft.TextField(hint_text="Nombre completo"))
+        self.input_usr_email = style_input(ft.TextField(hint_text="correo@ejemplo.com"))
+        self.input_usr_pass = style_input(
+            ft.TextField(hint_text="••••••••", password=True, can_reveal_password=True)
+        )
+        self.drop_usr_rol = style_input(
+            ft.Dropdown(
+                options=[
+                    ft.dropdown.Option(key="admin", text="Administrador"),
+                    ft.dropdown.Option(key="vendedor", text="Vendedor"),
+                ],
+                value="vendedor",
+            )
+        )
+
+        card_nuevo_usuario = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Registrar Nuevo Cajero / Admin",
+                        icon=ft.icons.PERSON_ADD,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    ft.ResponsiveRow(
+                        [
+                            _campo("Nombre", self.input_usr_nom, col={"xs": 12, "sm": 6}),
+                            _campo("Correo Electrónico", self.input_usr_email, col={"xs": 12, "sm": 6}),
+                            _campo("Contraseña", self.input_usr_pass, col={"xs": 12, "sm": 6}),
+                            _campo("Rol", self.drop_usr_rol, col={"xs": 12, "sm": 6}),
+                        ],
+                        spacing=12,
+                        run_spacing=12,
+                    ),
+                    ft.Row(
+                        [
+                            primary_btn(
+                                "Crear Usuario",
+                                icon=ft.icons.PERSON_ADD,
+                                on_click=self.guardar_usuario,
+                            )
+                        ],
+                        alignment=ft.MainAxisAlignment.END,
+                    ),
+                ],
+                spacing=14,
+            ),
+        )
+
+        card_lista_usuarios = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Usuarios Activos",
+                        icon=ft.icons.PEOPLE_OUTLINE,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    table_scroll_container(self.tabla_usuarios),
+                ],
+                spacing=14,
+            ),
+        )
+
         self.tab_usuarios = ft.Container(
-            padding=20,
+            padding=ft.padding.only(top=2),
             visible=False,
-            content=ft.Column([
-                ft.Text("Registrar Nuevo Cajero/Admin", weight=ft.FontWeight.BOLD, size=16),
-                ft.ResponsiveRow([self.input_usr_nom, self.input_usr_email]),
-                ft.ResponsiveRow([self.input_usr_pass, self.drop_usr_rol]),
-                ft.ElevatedButton("Crear Usuario", bgcolor=ft.colors.BLUE, color=ft.colors.WHITE, on_click=self.guardar_usuario),
-                ft.Divider(),
-                ft.Text("Usuarios Activos", weight=ft.FontWeight.BOLD, size=16),
-                ft.Container(content=self.tabla_usuarios, border=ft.border.all(1, ft.colors.GREY_200), border_radius=8)
-            ], scroll=ft.ScrollMode.AUTO, spacing=15)
+            content=ft.ResponsiveRow(
+                [card_nuevo_usuario, card_lista_usuarios],
+                spacing=16,
+                run_spacing=16,
+            ),
+        )
+
+        card_backup_accion = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Respaldo y Seguridad de Datos",
+                        icon=ft.icons.CLOUD_DOWNLOAD,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    ft.Text(
+                        "Descarga una copia completa de la base de datos en Excel (.xlsx).",
+                        size=13,
+                        color=TEXT_SECONDARY,
+                    ),
+                    ft.Container(
+                        bgcolor=TABLE_HEADER_BG,
+                        border=ft.border.all(1, CARD_BORDER),
+                        border_radius=8,
+                        padding=12,
+                        content=ft.Text(
+                            "Exporta productos, empaques, categorías, clientes, almacenes, traslados, proveedores, compras, ventas, proformas, gastos, cierres de caja, configuración y usuarios.",
+                            size=12,
+                            color=TEXT_MUTED,
+                        ),
+                    ),
+                    ft.Row(
+                        [
+                            primary_btn(
+                                "Descargar Copia de Seguridad",
+                                icon=ft.icons.CLOUD_DOWNLOAD,
+                                on_click=self.generar_backup_completo,
+                            )
+                        ],
+                        alignment=ft.MainAxisAlignment.START,
+                    ),
+                ],
+                spacing=14,
+            ),
+        )
+
+        card_backup_info = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Recomendaciones de Respaldo",
+                        icon=ft.icons.VERIFIED_USER_OUTLINED,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    _item_info(
+                        ft.icons.INFO_OUTLINE,
+                        "Solo el administrador tiene permiso para generar respaldos completos.",
+                    ),
+                    _item_info(
+                        ft.icons.DESCRIPTION_OUTLINED,
+                        "Cada tabla se guarda en una hoja independiente dentro del archivo Excel.",
+                    ),
+                    _item_info(
+                        ft.icons.SCHEDULE,
+                        "Realiza copias periódicas y consérvalas en un almacenamiento externo seguro.",
+                    ),
+                ],
+                spacing=12,
+            ),
         )
 
         self.tab_backup = ft.Container(
-            padding=25,
+            padding=ft.padding.only(top=2),
             visible=False,
-            content=ft.Column([
-                ft.Text("Respaldo y Seguridad de Datos", weight=ft.FontWeight.BOLD, size=18),
-                ft.Text("Descarga una copia completa en Excel (.xlsx).", size=13, color=ft.colors.GREY_700),
-                ft.Divider(),
-                ft.ElevatedButton("Descargar Copia de Seguridad", icon=ft.icons.CLOUD_DOWNLOAD, bgcolor=ft.colors.BLUE_800, color=ft.colors.WHITE, on_click=self.generar_backup_completo)
-            ], tight=True, spacing=15)
+            content=ft.ResponsiveRow(
+                [card_backup_accion, card_backup_info],
+                spacing=16,
+                run_spacing=16,
+            ),
         )
 
-        self.input_pass_actual = ft.TextField(label="Contraseña Actual", password=True, can_reveal_password=True, height=42, dense=True, text_size=13, col={"sm": 12, "md": 4})
-        self.input_pass_nueva = ft.TextField(label="Nueva Contraseña", password=True, can_reveal_password=True, height=42, dense=True, text_size=13, col={"sm": 12, "md": 4})
-        
+        self.input_pass_actual = style_input(
+            ft.TextField(hint_text="Ingresa tu contraseña actual", password=True, can_reveal_password=True)
+        )
+        self.input_pass_nueva = style_input(
+            ft.TextField(hint_text="Ingresa tu nueva contraseña", password=True, can_reveal_password=True)
+        )
+
+        card_cambiar_pass = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Cambiar mi Contraseña",
+                        icon=ft.icons.LOCK_OUTLINE,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    _campo("Contraseña Actual", self.input_pass_actual),
+                    _campo("Nueva Contraseña", self.input_pass_nueva),
+                    ft.Row(
+                        [
+                            primary_btn(
+                                "Actualizar Seguridad",
+                                icon=ft.icons.LOCK_OUTLINE,
+                                on_click=self.cambiar_password_personal,
+                            )
+                        ],
+                        alignment=ft.MainAxisAlignment.END,
+                    ),
+                ],
+                spacing=14,
+            ),
+        )
+
+        card_seguridad_info = card_container(
+            col={"xs": 12, "md": 6},
+            content=ft.Column(
+                [
+                    section_header(
+                        "Seguridad de la Cuenta",
+                        icon=ft.icons.SHIELD_OUTLINED,
+                        icon_color=TEXT_MUTED,
+                    ),
+                    ft.Divider(height=1, color=CARD_BORDER),
+                    _item_info(
+                        ft.icons.INFO_OUTLINE,
+                        "El cambio de contraseña se aplica únicamente al usuario con sesión activa.",
+                    ),
+                    _item_info(
+                        ft.icons.VERIFIED_USER_OUTLINED,
+                        "Utiliza una clave privada y evita compartir credenciales entre cajeros.",
+                    ),
+                ],
+                spacing=12,
+            ),
+        )
+
         self.tab_perfil = ft.Container(
-            padding=20,
+            padding=ft.padding.only(top=2),
             visible=False,
-            content=ft.Column([
-                ft.Text("Cambiar mi contraseña", weight=ft.FontWeight.BOLD, size=16),
-                ft.ResponsiveRow([self.input_pass_actual, self.input_pass_nueva]),
-                ft.ElevatedButton("Actualizar Seguridad", bgcolor=ft.colors.BLUE_800, color=ft.colors.WHITE, on_click=self.cambiar_password_personal)
-            ], spacing=15)
+            content=ft.ResponsiveRow(
+                [card_cambiar_pass, card_seguridad_info],
+                spacing=16,
+                run_spacing=16,
+            ),
         )
 
-        self.tabs_config = ft.Tabs(
-            selected_index=0,
-            animation_duration=200,
-            tabs=[
-                ft.Tab(text="Datos del Negocio", icon=ft.icons.STORE),
-                ft.Tab(text="Gestión de Usuarios", icon=ft.icons.PEOPLE),
-                ft.Tab(text="Copia de Seguridad", icon=ft.icons.BACKUP),
-                ft.Tab(text="Mi Perfil", icon=ft.icons.LOCK_PERSON)
+        self.tabs_config = style_tabs(
+            ft.Tabs(
+                selected_index=0,
+                animation_duration=200,
+                tabs=[
+                    _tab_item(ft.icons.STORE_OUTLINED, "Datos del Negocio"),
+                    _tab_item(ft.icons.PEOPLE_OUTLINE, "Gestión de Usuarios"),
+                    _tab_item(ft.icons.CLOUD_DOWNLOAD, "Copia de Seguridad"),
+                    _tab_item(ft.icons.LOCK_OUTLINE, "Mi Perfil"),
+                ],
+                on_change=self.cambiar_pestana_config,
+            )
+        )
+
+        header_card = card_container(
+            padding=ft.padding.only(left=20, right=20, top=16, bottom=0),
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Icon(ft.icons.SETTINGS_OUTLINED, size=22, color=TEXT_MUTED),
+                            ft.Text(
+                                "Configuración del Sistema",
+                                size=20,
+                                weight=ft.FontWeight.W_700,
+                                color=TEXT_PRIMARY,
+                            ),
+                        ],
+                        spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self.tabs_config,
+                ],
+                spacing=6,
+            ),
+        )
+
+        self.content = ft.Column(
+            [
+                header_card,
+                self.tab_negocio,
+                self.tab_usuarios,
+                self.tab_backup,
+                self.tab_perfil,
             ],
-            on_change=self.cambiar_pestana_config
+            spacing=16,
         )
-
-        self.content = ft.Column([
-            ft.Text("Configuración General", size=24, weight=ft.FontWeight.BOLD),
-            self.tabs_config,
-            self.tab_negocio,
-            self.tab_usuarios,
-            self.tab_backup,
-            self.tab_perfil
-        ], spacing=15)
         
     def iniciar(self):
         self.cargar_datos_negocio()

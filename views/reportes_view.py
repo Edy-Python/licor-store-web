@@ -7,6 +7,9 @@ from database import obtener_cursor
 from pdf_generator import exportar_ticket_pdf, exportar_proforma_pdf
 from time_service import ahora_local, fecha_local
 from .pos_view import DataManager
+import ui_theme as ui
+
+_MESES_CORTO = ("Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic")
 
 class ReportesView(ft.Container):
     def __init__(self, page: ft.Page, fn_ver_nota_venta=None, fn_solicitar_password=None, fn_cargar_inventario=None,
@@ -18,18 +21,14 @@ class ReportesView(ft.Container):
         self.fn_cargar_inventario = fn_cargar_inventario
         self.fn_cargar_proforma_pos = fn_cargar_proforma_pos
         self.visible = False
+        self._resumen_diario_chart = []
 
-        # Estilo de tarjeta principal
-        self.padding = 25
-        self.bgcolor = ft.colors.WHITE
-        self.border_radius = 16
-        self.shadow = ft.BoxShadow(
-            spread_radius=0,    
-            blur_radius=25,
-            color=ft.colors.with_opacity(0.04, ft.colors.BLACK),
-            offset=ft.Offset(0, 8)
-        )
-        self.border = ft.border.all(1, "#E2E8F0")
+        # Contenedor principal sobre canvas limpio para resaltar tarjetas blancas
+        self.padding = 8
+        self.bgcolor = ui.CANVAS_BG
+        self.border_radius = 0
+        self.shadow = None
+        self.border = None
 
         self.construir_interfaz()
 
@@ -39,124 +38,306 @@ class ReportesView(ft.Container):
         self.dp_fin = ft.DatePicker(on_change=self.cambiar_fecha_fin, cancel_text="Cancelar", confirm_text="Seleccionar")
         self.page.overlay.extend([self.dp_inicio, self.dp_fin])
 
-        self.filtro_rango_rep = ft.Dropdown(
+        self.filtro_rango_rep = ui.style_input(ft.Dropdown(
             label="Rango de Fechas",
             options=[
                 ft.dropdown.Option("Hoy"),
                 ft.dropdown.Option("Ayer"),
                 ft.dropdown.Option("Personalizado")
             ],
-            value="Hoy", col={"sm": 12, "md": 4},
-            height=42, text_size=13, dense=True,
+            value="Hoy", col={"xs": 12, "sm": 12, "md": 3, "lg": 3, "xl": 3},
             on_change=self.cambiar_filtro_reportes
+        ))
+
+        self.input_fecha_inicio = ui.style_input(ft.TextField(
+            label="Inicio", hint_text="YYYY-MM-DD", read_only=True, visible=False,
+            col={"xs": 10, "sm": 10, "md": 3}
+        ))
+        self.btn_cal_inicio = ft.IconButton(
+            icon=ft.icons.CALENDAR_MONTH, icon_color=ui.PRIMARY, tooltip="Elegir fecha inicio",
+            on_click=lambda _: self.page.open(self.dp_inicio), visible=False, col={"xs": 2, "sm": 2, "md": 1}
         )
 
-        self.input_fecha_inicio = ft.TextField(label="Inicio", hint_text="YYYY-MM-DD", read_only=True, visible=False, col={"sm": 8, "md": 3}, height=42, text_size=13, dense=True)
-        self.btn_cal_inicio = ft.IconButton(icon=ft.icons.CALENDAR_MONTH, icon_color=ft.colors.BLUE, on_click=lambda _: self.page.open(self.dp_inicio), visible=False, col={"sm": 4, "md": 1})
+        self.input_fecha_fin = ui.style_input(ft.TextField(
+            label="Fin", hint_text="YYYY-MM-DD", read_only=True, visible=False,
+            col={"xs": 10, "sm": 10, "md": 3}
+        ))
+        self.btn_cal_fin = ft.IconButton(
+            icon=ft.icons.CALENDAR_MONTH, icon_color=ui.PRIMARY, tooltip="Elegir fecha fin",
+            on_click=lambda _: self.page.open(self.dp_fin), visible=False, col={"xs": 2, "sm": 2, "md": 1}
+        )
 
-        self.input_fecha_fin = ft.TextField(label="Fin", hint_text="YYYY-MM-DD", read_only=True, visible=False, col={"sm": 8, "md": 3}, height=42, text_size=13, dense=True)
-        self.btn_cal_fin = ft.IconButton(icon=ft.icons.CALENDAR_MONTH, icon_color=ft.colors.BLUE, on_click=lambda _: self.page.open(self.dp_fin), visible=False, col={"sm": 4, "md": 1})
-
-        self.btn_aplicar_fechas = ft.ElevatedButton("Aplicar Rango", bgcolor=ft.colors.BLUE, color=ft.colors.WHITE, on_click=lambda _: self.cargar_ventas_diarias(), col={"sm": 12, "md": 4}, height=42, visible=False)
+        self.btn_aplicar_fechas = ui.primary_btn(
+            "Aplicar Rango", icon=ft.icons.CHECK,
+            on_click=lambda _: self.cargar_ventas_diarias(),
+            col={"xs": 12, "sm": 12, "md": 4}, visible=False
+        )
 
         # 2. Búsqueda y Resultados en Reportes
         self.lista_resultados_reporte = ft.ListView(spacing=2, padding=5, visible=False, height=150)
-        self.input_buscar_reporte = ft.TextField(
-            label="Buscar producto en el historial de ventas...", prefix_icon=ft.icons.SEARCH,
-            suffix=ft.IconButton(ft.icons.CLEAR, on_click=self.limpiar_busqueda_reporte),
+        self.input_buscar_reporte = ui.style_input(ft.TextField(
+            label="Buscar producto en el historial de ventas...",
+            prefix_icon=ft.icons.SEARCH,
+            suffix=ft.IconButton(ft.icons.CLEAR, icon_size=18, on_click=self.limpiar_busqueda_reporte),
             on_change=self.buscar_dinamico_reporte,
             on_submit=lambda _: self.cargar_ventas_diarias(),
-            col={"sm": 12, "md": 8},
-            height=42, text_size=13, dense=True
+            col={"xs": 12, "sm": 12, "md": 6, "lg": 6, "xl": 7},
+        ))
+
+        self.fila_fechas_personalizadas = ft.ResponsiveRow(
+            [self.input_fecha_inicio, self.btn_cal_inicio, self.input_fecha_fin, self.btn_cal_fin, self.btn_aplicar_fechas],
+            spacing=8, run_spacing=8,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            visible=False,
         )
 
-        # 3. Gráfico de Barras de Rotación
+        barra_filtros = ui.card_container(
+            padding=14,
+            content=ft.Column([
+                ft.ResponsiveRow([
+                    self.filtro_rango_rep,
+                    self.input_buscar_reporte,
+                    ui.success_btn(
+                        "Exportar Excel",
+                        icon=ft.icons.FILE_DOWNLOAD,
+                        on_click=self.exportar_reporte_ventas_excel,
+                        col={"xs": 12, "sm": 12, "md": 3, "lg": 3, "xl": 2},
+                    ),
+                ], spacing=10, run_spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.fila_fechas_personalizadas,
+                self.lista_resultados_reporte,
+            ], spacing=10, tight=True),
+        )
+
+        # 2b. 4 Tarjetas KPI Superiores (calculadas en Python sobre filas ya consultadas)
+        self.lbl_kpi_ventas_val = ft.Text("S/ 0.00", size=22, weight=ft.FontWeight.BOLD, color=ui.TEXT_PRIMARY)
+        self.lbl_kpi_ventas_sub = ft.Text("Rango: Hoy", size=12, color=ui.TEXT_MUTED)
+
+        self.lbl_kpi_utilidad_val = ft.Text("S/ 0.00", size=22, weight=ft.FontWeight.BOLD, color=ui.TEXT_PRIMARY)
+        self.lbl_kpi_margen = ft.Text("Margen: 0.0%", size=11, weight=ft.FontWeight.BOLD, color="#15803D", no_wrap=True)
+        pill_margen = ft.Row([
+            ft.Container(
+                content=self.lbl_kpi_margen,
+                bgcolor="#DCFCE7",
+                border_radius=20,
+                padding=ft.padding.symmetric(horizontal=10, vertical=3),
+            )
+        ], tight=True)
+
+        self.lbl_kpi_transacciones_val = ft.Text("0 Tickets", size=22, weight=ft.FontWeight.BOLD, color=ui.TEXT_PRIMARY)
+        self.lbl_kpi_ticket_prom = ft.Text("Ticket Promedio: S/ 0.00", size=12, color=ui.TEXT_MUTED)
+
+        self.lbl_kpi_dolares_val = ft.Text("$ 0.00", size=22, weight=ft.FontWeight.BOLD, color=ui.TEXT_PRIMARY)
+        self.lbl_kpi_dolares_sub = ft.Text("Utilidad: $ 0.00", size=12, color=ui.TEXT_MUTED)
+
+        fila_kpis = ft.ResponsiveRow(
+            [
+                ui.kpi_card(
+                    "Ventas Totales (S/)",
+                    self.lbl_kpi_ventas_val,
+                    self.lbl_kpi_ventas_sub,
+                    icon=ft.icons.TRENDING_UP,
+                    icon_color=ui.SUCCESS,
+                    padding=16,
+                    col={"xs": 12, "sm": 6, "md": 6, "lg": 3},
+                ),
+                ui.kpi_card(
+                    "Utilidad Neta (S/)",
+                    self.lbl_kpi_utilidad_val,
+                    pill_margen,
+                    icon=ft.icons.PAYMENTS,
+                    icon_color=ui.SUCCESS_DARK,
+                    padding=16,
+                    col={"xs": 12, "sm": 6, "md": 6, "lg": 3},
+                ),
+                ui.kpi_card(
+                    "Transacciones",
+                    self.lbl_kpi_transacciones_val,
+                    self.lbl_kpi_ticket_prom,
+                    icon=ft.icons.RECEIPT_LONG,
+                    icon_color=ui.PRIMARY,
+                    padding=16,
+                    col={"xs": 12, "sm": 6, "md": 6, "lg": 3},
+                ),
+                ui.kpi_card(
+                    "Total Dólares ($)",
+                    self.lbl_kpi_dolares_val,
+                    self.lbl_kpi_dolares_sub,
+                    icon=ft.icons.ATTACH_MONEY,
+                    icon_color=ui.TEAL,
+                    padding=16,
+                    col={"xs": 12, "sm": 6, "md": 6, "lg": 3},
+                ),
+            ],
+            spacing=14,
+            run_spacing=14,
+        )
+
+        # 3. Gráfico de Barras y Top 5 Productos más Vendidos (Fila Analítica lg=7 + lg=5)
         self.grafico_rotacion = ft.BarChart(
-            bar_groups=[], bottom_axis=ft.ChartAxis(labels=[], labels_size=60),
-            horizontal_grid_lines=ft.ChartGridLines(color=ft.colors.GREY_300, width=1, dash_pattern=[3, 3]),
-            tooltip_bgcolor=ft.colors.BLACK87, interactive=True
+            bar_groups=[],
+            min_y=0,
+            left_axis=ft.ChartAxis(labels_size=48),
+            bottom_axis=ft.ChartAxis(labels=[], labels_size=36),
+            border=ft.border.only(bottom=ft.BorderSide(1, ui.CARD_BORDER)),
+            horizontal_grid_lines=ft.ChartGridLines(color=ui.CARD_BORDER, width=1, dash_pattern=[4, 4]),
+            tooltip_bgcolor=ui.SIDEBAR_BG,
+            interactive=True,
+            expand=True,
         )
 
-        self.contenedor_grafico = ft.Container(
-            content=self.grafico_rotacion, height=320, padding=20, bgcolor=ft.colors.WHITE,
-            border_radius=10, border=ft.border.all(1, ft.colors.GREY_200)
+        leyenda_grafico = ft.Row(
+            [
+                ft.Row([
+                    ft.Container(width=10, height=10, bgcolor=ui.PRIMARY, border_radius=3),
+                    ft.Text("Ventas (S/)", size=12, color=ui.TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+                ], spacing=6, tight=True),
+                ft.Row([
+                    ft.Container(width=10, height=10, bgcolor=ui.SUCCESS, border_radius=3),
+                    ft.Text("Utilidad (S/)", size=12, color=ui.TEXT_SECONDARY, weight=ft.FontWeight.W_500),
+                ], spacing=6, tight=True),
+            ],
+            spacing=14,
+            tight=True,
+        )
+
+        self.contenedor_grafico = ui.card_container(
+            padding=18,
+            col={"xs": 12, "lg": 7},
+            content=ft.Column([
+                ui.section_header("Ventas y Utilidades Diarias", icon=ft.icons.BAR_CHART, icon_color=ui.PRIMARY, trailing=leyenda_grafico),
+                ft.Container(content=self.grafico_rotacion, height=250, padding=ft.padding.only(top=10, right=8)),
+            ], spacing=10, tight=True),
+        )
+
+        self.col_top_productos = ft.Column(spacing=14, scroll=ft.ScrollMode.AUTO)
+        self.contenedor_top_productos = ui.card_container(
+            padding=18,
+            col={"xs": 12, "lg": 5},
+            content=ft.Column([
+                ui.section_header("Top 5 Productos más Vendidos", icon=ft.icons.TRENDING_UP, icon_color=ui.PRIMARY),
+                ft.Container(content=self.col_top_productos, height=250, padding=ft.padding.only(top=6)),
+            ], spacing=10, tight=True),
+        )
+
+        fila_analitica = ft.ResponsiveRow(
+            [self.contenedor_grafico, self.contenedor_top_productos],
+            spacing=14,
+            run_spacing=14,
         )
 
         # 4. Tabla de Ventas Diarias
-        self.tabla_ventas_diarias = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
+        self.tabla_ventas_diarias = ui.style_table(ft.DataTable(
+            column_spacing=24,
             columns=[
-                ft.DataColumn(ft.Text("Ticket", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Fecha y Hora", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Cliente/Estado", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Total (S/)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Util (S/)", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700)),
-                ft.DataColumn(ft.Text("Total ($)", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Util ($)", weight=ft.FontWeight.BOLD, color=ft.colors.GREEN_700)),
-                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Ticket")),
+                ft.DataColumn(ft.Text("Fecha y Hora")),
+                ft.DataColumn(ft.Text("Cliente / Estado")),
+                ft.DataColumn(ft.Text("Total (S/)"), numeric=True),
+                ft.DataColumn(ft.Text("Util (S/)", color=ui.SUCCESS_DARK), numeric=True),
+                ft.DataColumn(ft.Text("Total ($)"), numeric=True),
+                ft.DataColumn(ft.Text("Util ($)", color=ui.SUCCESS_DARK), numeric=True),
+                ft.DataColumn(ft.Text("Acciones")),
             ],
             rows=[]
+        ))
+
+        tarjeta_historial = ui.card_container(
+            padding=18,
+            content=ft.Column([
+                ui.section_header("Historial Detallado de Ventas Recientes", icon=ft.icons.HISTORY, icon_color=ui.PRIMARY),
+                ft.Row([self.tabla_ventas_diarias], scroll=ft.ScrollMode.AUTO),
+            ], spacing=12, tight=True),
         )
 
         # 5. Tab Gráficos
         self.tab_graficos = ft.Container(
-            padding=10,
+            padding=ft.padding.only(top=14),
             visible=True,
             content=ft.Column([
-                ft.ResponsiveRow([self.filtro_rango_rep, self.input_fecha_inicio, self.btn_cal_inicio, self.input_fecha_fin, self.btn_cal_fin, self.btn_aplicar_fechas], vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ft.ResponsiveRow([
-                    self.input_buscar_reporte,
-                    ft.ElevatedButton("Cuadrar Caja (Rango)", icon=ft.icons.CALCULATE, bgcolor="#F39C12", color=ft.colors.WHITE, on_click=self.cuadrar_caja_diaria, col={"sm": 12, "md": 3}),
-                    ft.ElevatedButton("Exportar Excel", icon=ft.icons.FILE_DOWNLOAD, bgcolor=ft.colors.TEAL_800, color=ft.colors.WHITE, on_click=self.exportar_reporte_ventas_excel, col={"sm": 12, "md": 3})
-                ], vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                self.lista_resultados_reporte,
-                self.contenedor_grafico,
-                ft.Column([self.tabla_ventas_diarias])
-            ])
+                barra_filtros,
+                fila_kpis,
+                fila_analitica,
+                tarjeta_historial,
+            ], spacing=14)
         )
 
         # 6. Tab Auditoría y Utilidades
-        self.tabla_auditoria = ft.DataTable(
-            columns=[ft.DataColumn(ft.Text("Fecha/Hora")), ft.DataColumn(ft.Text("Tipo")), ft.DataColumn(ft.Text("Ticket/Prod")), ft.DataColumn(ft.Text("Comentario/Justificación"))],
+        self.tabla_auditoria = ui.style_table(ft.DataTable(
+            column_spacing=24,
+            columns=[
+                ft.DataColumn(ft.Text("Fecha/Hora")),
+                ft.DataColumn(ft.Text("Tipo")),
+                ft.DataColumn(ft.Text("Ticket/Prod")),
+                ft.DataColumn(ft.Text("Comentario/Justificación")),
+            ],
             rows=[]
-        )
-        self.lbl_utilidad_neta = ft.Text("S/ 0.00", size=24, weight=ft.FontWeight.BOLD, color=ft.colors.GREEN)
+        ))
+        self.lbl_utilidad_neta = ft.Text("S/ 0.00", size=24, weight=ft.FontWeight.BOLD, color=ui.SUCCESS_DARK)
 
         self.tab_auditoria = ft.Container(
-            padding=10,
+            padding=ft.padding.only(top=14),
             visible=False,
             content=ft.Column([
-                ft.Row([ft.Text("Utilidad Neta del Día:", size=18, weight=ft.FontWeight.BOLD), self.lbl_utilidad_neta]),
-                ft.Divider(),
-                ft.Text("Registro de Comentarios y Justificaciones", weight=ft.FontWeight.BOLD),
-                ft.Column([self.tabla_auditoria])
-            ])
+                ft.ResponsiveRow([
+                    ui.kpi_card(
+                        "Utilidad Neta del Día",
+                        self.lbl_utilidad_neta,
+                        ft.Text("Resumen acumulado de ventas válidas hoy", size=12, color=ui.TEXT_MUTED),
+                        icon=ft.icons.TRENDING_UP,
+                        icon_color=ui.SUCCESS,
+                        padding=16,
+                        col={"xs": 12, "sm": 8, "md": 5, "lg": 4},
+                    )
+                ], spacing=14, run_spacing=14),
+                ui.card_container(
+                    padding=18,
+                    content=ft.Column([
+                        ui.section_header("Registro de Comentarios y Justificaciones", icon=ft.icons.ASSESSMENT, icon_color=ui.PRIMARY),
+                        ft.Row([self.tabla_auditoria], scroll=ft.ScrollMode.AUTO),
+                    ], spacing=12, tight=True),
+                ),
+            ], spacing=14)
         )
 
         # 6b. Tab Proformas Activas
         self.tab_proformas = self._construir_tab_proformas()
 
-        # 7. Tabs de navegación de Reportes
-        self.tabs_reportes = ft.Tabs(
+        # 7. Tabs de navegación de Reportes (solo las 3 pestañas reales, con íconos en línea e indicador #2563EB)
+        self.tabs_reportes = ui.style_tabs(ft.Tabs(
             selected_index=0,
             on_change=self.cambiar_pestana_reportes,
             tabs=[
-                ft.Tab(text="Historial y Gráficos"),
-                ft.Tab(text="Auditoría y Utilidades"),
-                ft.Tab(text="Proformas Activas")
+                ft.Tab(tab_content=ft.Row([
+                    ft.Icon(ft.icons.SHOW_CHART, size=18),
+                    ft.Text("Historial y Gráficos", size=13, weight=ft.FontWeight.W_600),
+                ], spacing=6, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)),
+                ft.Tab(tab_content=ft.Row([
+                    ft.Icon(ft.icons.ASSESSMENT, size=18),
+                    ft.Text("Auditoría y Utilidades", size=13, weight=ft.FontWeight.W_600),
+                ], spacing=6, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)),
+                ft.Tab(tab_content=ft.Row([
+                    ft.Icon(ft.icons.DESCRIPTION, size=18),
+                    ft.Text("Proformas Activas", size=13, weight=ft.FontWeight.W_600),
+                ], spacing=6, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER)),
             ]
+        ))
+
+        encabezado_reportes = ui.card_container(
+            padding=ft.padding.only(left=20, right=20, top=16, bottom=0),
+            content=ft.Column([
+                ft.Text("Centro de Reportes y Analítica", size=20, weight=ft.FontWeight.W_700, color=ui.TEXT_PRIMARY),
+                self.tabs_reportes,
+            ], spacing=6, tight=True),
         )
 
         # Montaje del contenedor
         self.content = ft.Column([
-            ft.Text("Centro de Reportes", size=24, weight=ft.FontWeight.BOLD),
-            self.tabs_reportes,
+            encabezado_reportes,
             self.tab_graficos,
             self.tab_auditoria,
             self.tab_proformas
-        ])
+        ], spacing=0)
 
     # --- CONTROLADORES DE FECHA Y FILTROS ---
     def cambiar_fecha_inicio(self, e):
@@ -176,6 +357,7 @@ class ReportesView(ft.Container):
         self.input_fecha_fin.visible = es_personalizado
         self.btn_cal_fin.visible = es_personalizado
         self.btn_aplicar_fechas.visible = es_personalizado
+        self.fila_fechas_personalizadas.visible = es_personalizado
         self.page.update()
         if not es_personalizado:
             self.cargar_ventas_diarias()
@@ -208,42 +390,49 @@ class ReportesView(ft.Container):
                 ft.Segment(value="Todas", label=ft.Text("Todas")),
             ]
         )
-        self.input_buscar_pf = ft.TextField(
+        self.input_buscar_pf = ui.style_input(ft.TextField(
             label="Buscar por código, cliente o DNI...", prefix_icon=ft.icons.SEARCH,
             on_submit=lambda e: self.cargar_proformas(),
-            height=42, text_size=13, dense=True, expand=True
-        )
-        self.lbl_resumen_pf = ft.Text("", size=12, color="#64748B")
-        self.tabla_proformas = ft.DataTable(
-            heading_row_color=ft.colors.GREY_100,
-            border_radius=8,
-            border=ft.border.all(1, ft.colors.GREY_200),
-            column_spacing=18,
+            expand=True
+        ))
+        self.lbl_resumen_pf = ft.Text("", size=12, color=ui.TEXT_MUTED, weight=ft.FontWeight.W_500)
+        self.tabla_proformas = ui.style_table(ft.DataTable(
+            column_spacing=20,
             columns=[
-                ft.DataColumn(ft.Text("Código", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Emisión", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Vence", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Cliente", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Total (S/)", weight=ft.FontWeight.BOLD), numeric=True),
-                ft.DataColumn(ft.Text("Total ($)", weight=ft.FontWeight.BOLD), numeric=True),
-                ft.DataColumn(ft.Text("Ítems", weight=ft.FontWeight.BOLD), numeric=True),
-                ft.DataColumn(ft.Text("Estado", weight=ft.FontWeight.BOLD)),
-                ft.DataColumn(ft.Text("Acciones", weight=ft.FontWeight.BOLD)),
+                ft.DataColumn(ft.Text("Código")),
+                ft.DataColumn(ft.Text("Emisión")),
+                ft.DataColumn(ft.Text("Vence")),
+                ft.DataColumn(ft.Text("Cliente")),
+                ft.DataColumn(ft.Text("Total (S/)"), numeric=True),
+                ft.DataColumn(ft.Text("Total ($)"), numeric=True),
+                ft.DataColumn(ft.Text("Ítems"), numeric=True),
+                ft.DataColumn(ft.Text("Estado")),
+                ft.DataColumn(ft.Text("Acciones")),
             ],
             rows=[]
-        )
+        ))
         return ft.Container(
-            padding=10,
+            padding=ft.padding.only(top=14),
             visible=False,
             content=ft.Column([
-                ft.Row([
-                    self.filtro_estado_pf,
-                    ft.IconButton(ft.icons.REFRESH, tooltip="Actualizar", on_click=lambda e: self.cargar_proformas()),
-                ], wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                ft.Row([self.input_buscar_pf]),
-                self.lbl_resumen_pf,
-                ft.Column([self.tabla_proformas], scroll=ft.ScrollMode.AUTO)
-            ])
+                ui.card_container(
+                    padding=16,
+                    content=ft.Column([
+                        ft.Row([
+                            self.filtro_estado_pf,
+                            ui.outline_btn("Actualizar", icon=ft.icons.REFRESH, height=40, on_click=lambda e: self.cargar_proformas()),
+                        ], wrap=True, spacing=12, run_spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                        ft.Row([self.input_buscar_pf]),
+                    ], spacing=12, tight=True),
+                ),
+                ui.card_container(
+                    padding=18,
+                    content=ft.Column([
+                        ui.section_header("Listado de Proformas", icon=ft.icons.DESCRIPTION, icon_color=ui.PRIMARY, trailing=self.lbl_resumen_pf),
+                        ft.Row([self.tabla_proformas], scroll=ft.ScrollMode.AUTO),
+                    ], spacing=12, tight=True),
+                ),
+            ], spacing=14)
         )
 
     def _cambiar_filtro_pf(self, e):
@@ -590,10 +779,46 @@ class ReportesView(ft.Container):
                     except Exception:
                         pass
 
+            total_ventas_pen = 0.0
+            total_util_pen = 0.0
+            total_ventas_usd = 0.0
+            total_util_usd = 0.0
+            cant_tickets_validos = 0
+            cant_anuladas = 0
+            resumen_diario: dict = {}
+
             for fila in filas:
                 id_v, cod, fecha, hora, cliente, t_pen, u_pen, t_usd, u_usd, estado, cond_pago, gar_monto, gar_mon, gar_est = fila
                 es_anulada = (estado == "Anulada")
-                color_texto = ft.colors.RED if es_anulada else ft.colors.BLACK
+                if not es_anulada:
+                    val_tp = float(t_pen or 0.0)
+                    val_up = float(u_pen or 0.0)
+                    val_tu = float(t_usd or 0.0)
+                    val_uu = float(u_usd or 0.0)
+                    total_ventas_pen += val_tp
+                    total_util_pen += val_up
+                    total_ventas_usd += val_tu
+                    total_util_usd += val_uu
+                    cant_tickets_validos += 1
+
+                    if isinstance(fecha, datetime.datetime):
+                        f_key = fecha.date()
+                    elif isinstance(fecha, datetime.date):
+                        f_key = fecha
+                    else:
+                        f_str = str(fecha or "")[:10]
+                        try:
+                            f_key = datetime.date.fromisoformat(f_str)
+                        except Exception:
+                            f_key = f_str
+                    if f_key not in resumen_diario:
+                        resumen_diario[f_key] = [0.0, 0.0]
+                    resumen_diario[f_key][0] += val_tp
+                    resumen_diario[f_key][1] += val_up
+                else:
+                    cant_anuladas += 1
+
+                color_texto = ui.DANGER if es_anulada else ui.TEXT_PRIMARY
                 texto_cliente = f"{cliente} (ANULADO)" if es_anulada else f"{cliente if cliente else 'VARIOS'} - {cond_pago}"
                 fecha_hora_str = f"{fecha}  {hora}"
 
@@ -626,22 +851,47 @@ class ReportesView(ft.Container):
                         )
                     )
 
-                btn_ver = ft.IconButton(ft.icons.VISIBILITY, icon_color=ft.colors.BLUE, tooltip="Ver Ticket", data=(id_v, cod), on_click=clic_ver)
-                btn_pdf = ft.IconButton(ft.icons.PICTURE_AS_PDF, icon_color=ft.colors.RED, tooltip="Exportar / Imprimir PDF", data=(id_v, cod), on_click=clic_pdf)
-                btn_anular = ft.IconButton(ft.icons.CANCEL, icon_color=ft.colors.GREY if es_anulada else ft.colors.RED, disabled=es_anulada, data=(id_v, cod), on_click=clic_anular)
+                btn_ver = ft.IconButton(ft.icons.VISIBILITY, icon_size=18, icon_color=ui.PRIMARY, tooltip="Ver Ticket", data=(id_v, cod), on_click=clic_ver)
+                btn_pdf = ft.IconButton(ft.icons.PICTURE_AS_PDF, icon_size=18, icon_color=ui.DANGER, tooltip="Exportar / Imprimir PDF", data=(id_v, cod), on_click=clic_pdf)
+                btn_anular = ft.IconButton(ft.icons.CANCEL, icon_size=18, icon_color=ui.TEXT_MUTED if es_anulada else ui.DANGER, tooltip="Anular Venta", disabled=es_anulada, data=(id_v, cod), on_click=clic_anular)
 
                 acciones = ft.Row([btn_ver, btn_pdf, btn_anular], spacing=0)
 
                 self.tabla_ventas_diarias.rows.append(ft.DataRow(cells=[
-                    ft.DataCell(ft.Text(cod, color=color_texto)),
-                    ft.DataCell(ft.Text(fecha_hora_str, color=color_texto)),
+                    ft.DataCell(ft.Text(cod, color=color_texto, weight=ft.FontWeight.W_600)),
+                    ft.DataCell(ft.Text(fecha_hora_str, color=ui.DANGER if es_anulada else ui.TEXT_SECONDARY)),
                     ft.DataCell(ft.Column(controles_cliente, spacing=2, tight=True) if len(controles_cliente) > 1 else controles_cliente[0]),
-                    ft.DataCell(ft.Text(f"{t_pen:.2f}", color=color_texto)),
-                    ft.DataCell(ft.Text(f"{u_pen:.2f}", color=ft.colors.GREEN_700, weight=ft.FontWeight.BOLD)),
-                    ft.DataCell(ft.Text(f"{t_usd:.2f}", color=color_texto)),
-                    ft.DataCell(ft.Text(f"{u_usd:.2f}", color=ft.colors.GREEN_700, weight=ft.FontWeight.BOLD)),
+                    ft.DataCell(ft.Text(f"S/ {t_pen:.2f}", color=color_texto)),
+                    ft.DataCell(ft.Text(f"S/ {u_pen:.2f}", color=ui.DANGER if es_anulada else ui.SUCCESS_DARK, weight=ft.FontWeight.BOLD)),
+                    ft.DataCell(ft.Text(f"$ {t_usd:.2f}", color=color_texto)),
+                    ft.DataCell(ft.Text(f"$ {u_usd:.2f}", color=ui.DANGER if es_anulada else ui.SUCCESS_DARK, weight=ft.FontWeight.BOLD)),
                     ft.DataCell(acciones)
                 ]))
+
+            # Actualizar KPIs superiores en Python (0 SQL extra)
+            margen_pct = (total_util_pen / total_ventas_pen * 100.0) if total_ventas_pen > 0 else 0.0
+            ticket_prom = (total_ventas_pen / cant_tickets_validos) if cant_tickets_validos > 0 else 0.0
+            rango_lbl = self.filtro_rango_rep.value or "Hoy"
+            if rango_lbl == "Personalizado" and self.input_fecha_inicio.value and self.input_fecha_fin.value:
+                rango_txt = f"{self.input_fecha_inicio.value} a {self.input_fecha_fin.value}"
+            else:
+                rango_txt = f"Rango: {rango_lbl}"
+            if cant_anuladas > 0:
+                rango_txt = f"{rango_txt} · {cant_anuladas} anulada(s)"
+
+            self.lbl_kpi_ventas_val.value = f"S/ {total_ventas_pen:,.2f}"
+            self.lbl_kpi_ventas_sub.value = rango_txt
+            self.lbl_kpi_utilidad_val.value = f"S/ {total_util_pen:,.2f}"
+            self.lbl_kpi_margen.value = f"Margen: {margen_pct:.1f}%"
+            self.lbl_kpi_transacciones_val.value = f"{cant_tickets_validos} {'Ticket' if cant_tickets_validos == 1 else 'Tickets'}"
+            self.lbl_kpi_ticket_prom.value = f"Ticket Promedio: S/ {ticket_prom:,.2f}"
+            self.lbl_kpi_dolares_val.value = f"$ {total_ventas_usd:,.2f}"
+            self.lbl_kpi_dolares_sub.value = f"Utilidad: $ {total_util_usd:,.2f}"
+
+            self._resumen_diario_chart = [
+                (f_k, vals[0], vals[1])
+                for f_k, vals in sorted(resumen_diario.items(), key=lambda item: str(item[0]))
+            ]
 
             self.tabla_ventas_diarias.update()
             self.actualizar_grafico_barras()
@@ -855,26 +1105,131 @@ class ReportesView(ft.Container):
                 reverse=True
             )[:5]
 
+            # 1. Actualizar Top 5 Productos más Vendidos con ft.ProgressBar
+            self.col_top_productos.controls.clear()
+            if resultados:
+                max_unid = max((float(r[1]) for r in resultados), default=1.0) or 1.0
+                for nombre_prod, unidades in resultados:
+                    unid_val = float(unidades or 0.0)
+                    proporcion = min(1.0, max(0.0, unid_val / max_unid)) if max_unid > 0 else 0.0
+                    self.col_top_productos.controls.append(
+                        ft.Column([
+                            ft.Row([
+                                ft.Text(
+                                    str(nombre_prod),
+                                    size=12,
+                                    weight=ft.FontWeight.W_600,
+                                    color=ui.TEXT_PRIMARY,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                    expand=True,
+                                ),
+                                ft.Text(
+                                    f"{unid_val:.0f} uds",
+                                    size=12,
+                                    weight=ft.FontWeight.W_600,
+                                    color=ui.TEXT_SECONDARY,
+                                    no_wrap=True,
+                                ),
+                            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                            ft.ProgressBar(
+                                value=proporcion,
+                                color="#2563EB",
+                                bgcolor="#E2E8F0",
+                                height=8,
+                                border_radius=4,
+                            ),
+                        ], spacing=6, tight=True)
+                    )
+            else:
+                self.col_top_productos.controls.append(
+                    ft.Container(
+                        padding=ft.padding.symmetric(vertical=40),
+                        alignment=ft.alignment.center,
+                        content=ft.Text("Sin datos de productos en este rango.", size=13, color=ui.TEXT_MUTED),
+                    )
+                )
+
+            # 2. Actualizar Gráfico de Barras estilizado (#2563EB Ventas y #10B981 Utilidad)
             self.grafico_rotacion.bar_groups.clear()
             self.grafico_rotacion.bottom_axis.labels.clear()
 
-            colores = [ft.colors.BLUE, ft.colors.GREEN, ft.colors.ORANGE, ft.colors.PURPLE, ft.colors.RED]
-            max_y = 0
+            dias_chart = self._resumen_diario_chart[-7:] if self._resumen_diario_chart else []
+            max_y = 0.0
 
-            if resultados:
-                for i, fila in enumerate(resultados):
-                    nombre_completo = str(fila[0])
-                    nombre_corto = nombre_completo[:12] + "..." if len(nombre_completo) > 12 else nombre_completo
-                    unidades = float(fila[1]) if fila[1] else 0.0
-                    if unidades > max_y:
-                        max_y = unidades
-                    self.grafico_rotacion.bar_groups.append(ft.BarChartGroup(x=i, bar_rods=[ft.BarChartRod(from_y=0, to_y=unidades, width=35, color=colores[i % len(colores)], tooltip=f"{unidades:.0f} unid.")]))
-                    self.grafico_rotacion.bottom_axis.labels.append(ft.ChartAxisLabel(value=i, label=ft.Text(nombre_corto, size=11, weight=ft.FontWeight.BOLD)))
+            if dias_chart:
+                ancho_barra = 28 if len(dias_chart) <= 3 else 20
+                for i, (f_key, v_pen, u_pen) in enumerate(dias_chart):
+                    etiqueta_fecha = (
+                        f"{f_key.day:02d} {_MESES_CORTO[f_key.month - 1]}"
+                        if isinstance(f_key, datetime.date)
+                        else str(f_key)[-5:]
+                    )
+                    val_v = max(0.0, float(v_pen))
+                    val_u = max(0.0, float(u_pen))
+                    if val_v > max_y:
+                        max_y = val_v
+                    if val_u > max_y:
+                        max_y = val_u
+                    self.grafico_rotacion.bar_groups.append(
+                        ft.BarChartGroup(
+                            x=i,
+                            bars_space=4,
+                            bar_rods=[
+                                ft.BarChartRod(
+                                    from_y=0,
+                                    to_y=val_v,
+                                    width=ancho_barra,
+                                    color="#2563EB",
+                                    border_radius=ft.border_radius.only(top_left=6, top_right=6),
+                                    tooltip=f"Ventas: S/ {float(v_pen):,.2f}",
+                                ),
+                                ft.BarChartRod(
+                                    from_y=0,
+                                    to_y=val_u,
+                                    width=ancho_barra,
+                                    color="#10B981",
+                                    border_radius=ft.border_radius.only(top_left=6, top_right=6),
+                                    tooltip=f"Utilidad: S/ {float(u_pen):,.2f}",
+                                ),
+                            ],
+                        )
+                    )
+                    self.grafico_rotacion.bottom_axis.labels.append(
+                        ft.ChartAxisLabel(
+                            value=i,
+                            label=ft.Container(
+                                padding=ft.padding.only(top=6),
+                                content=ft.Text(etiqueta_fecha, size=11, weight=ft.FontWeight.W_600, color=ui.TEXT_SECONDARY),
+                            ),
+                        )
+                    )
             else:
-                self.grafico_rotacion.bar_groups.append(ft.BarChartGroup(x=0, bar_rods=[ft.BarChartRod(from_y=0, to_y=0, width=35, color=ft.colors.GREY)]))
-                self.grafico_rotacion.bottom_axis.labels.append(ft.ChartAxisLabel(value=0, label=ft.Text("Sin datos", size=11)))
+                self.grafico_rotacion.bar_groups.append(
+                    ft.BarChartGroup(
+                        x=0,
+                        bar_rods=[
+                            ft.BarChartRod(
+                                from_y=0,
+                                to_y=0,
+                                width=28,
+                                color=ui.CARD_BORDER,
+                                border_radius=ft.border_radius.only(top_left=6, top_right=6),
+                            )
+                        ],
+                    )
+                )
+                self.grafico_rotacion.bottom_axis.labels.append(
+                    ft.ChartAxisLabel(
+                        value=0,
+                        label=ft.Container(
+                            padding=ft.padding.only(top=6),
+                            content=ft.Text("Sin datos", size=11, color=ui.TEXT_MUTED),
+                        ),
+                    )
+                )
 
-            self.grafico_rotacion.max_y = max_y + (max_y * 0.2) if max_y > 0 else 10
+            self.grafico_rotacion.max_y = max_y * 1.18 if max_y > 0 else 10
             self.page.update()
 
         except Exception as e:
@@ -887,11 +1242,21 @@ class ReportesView(ft.Container):
             with obtener_cursor() as cursor:
                 cursor.execute("SELECT fecha_emision, hora_emision, codigo_ticket, observaciones FROM ventas WHERE fecha_emision = %s AND observaciones != ''", (fecha_hoy,))
                 for v in cursor.fetchall():
-                    self.tabla_auditoria.rows.append(ft.DataRow(cells=[ft.DataCell(ft.Text(f"{v[0]} {v[1]}")), ft.DataCell(ft.Text("Venta", color=ft.colors.BLUE)), ft.DataCell(ft.Text(v[2])), ft.DataCell(ft.Text(v[3]))]))
+                    self.tabla_auditoria.rows.append(ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(f"{v[0]} {v[1]}", color=ui.TEXT_SECONDARY)),
+                        ft.DataCell(ui.status_pill("Venta", "#DBEAFE", "#1D4ED8")),
+                        ft.DataCell(ft.Text(v[2], weight=ft.FontWeight.W_600, color=ui.TEXT_PRIMARY)),
+                        ft.DataCell(ft.Text(v[3], color=ui.TEXT_PRIMARY)),
+                    ]))
 
                 cursor.execute("SELECT fecha_ingreso, p.nombre, comentarios FROM historial_ingresos h JOIN productos p ON h.id_producto = p.id_producto WHERE DATE(fecha_ingreso) = %s AND comentarios != ''", (fecha_hoy,))
                 for i in cursor.fetchall():
-                    self.tabla_auditoria.rows.append(ft.DataRow(cells=[ft.DataCell(ft.Text(str(i[0])[:16])), ft.DataCell(ft.Text("Ingreso Inv.", color=ft.colors.ORANGE)), ft.DataCell(ft.Text(i[1])), ft.DataCell(ft.Text(i[2]))]))
+                    self.tabla_auditoria.rows.append(ft.DataRow(cells=[
+                        ft.DataCell(ft.Text(str(i[0])[:16], color=ui.TEXT_SECONDARY)),
+                        ft.DataCell(ui.status_pill("Ingreso Inv.", "#FFEDD5", "#C2410C")),
+                        ft.DataCell(ft.Text(i[1], weight=ft.FontWeight.W_600, color=ui.TEXT_PRIMARY)),
+                        ft.DataCell(ft.Text(i[2], color=ui.TEXT_PRIMARY)),
+                    ]))
 
                 cursor.execute("""
                     SELECT SUM(total_pen), SUM(utilidad_pen) 
@@ -900,7 +1265,7 @@ class ReportesView(ft.Container):
                 """, (fecha_hoy,))
                 resultado = cursor.fetchone()
                 utilidad = float(resultado[1]) if resultado and resultado[1] else 0.00
-                self.lbl_utilidad_neta.value = f"S/ {utilidad:.2f}"
+                self.lbl_utilidad_neta.value = f"S/ {utilidad:,.2f}"
             self.page.update()
         except Exception as e:
             print(e)

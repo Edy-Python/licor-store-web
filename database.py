@@ -186,6 +186,59 @@ except Exception as ex_pool:
     db_pool = None
 
 
+def _es_error_desconexion_mysql(exc: Exception) -> bool:
+    errno = getattr(exc, "errno", None)
+    if errno in (2006, 2013, 2055, 4031):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "10054",
+            "2006",
+            "2013",
+            "2055",
+            "server has gone away",
+            "lost connection",
+            "connection reset",
+            "forcibly closed",
+            "not connected",
+            "mysql connection not available",
+        )
+    )
+
+
+def _asegurar_conexion_viva(conn):
+    """Verifica la conexión MySQL y fuerza reconexión ante desconexiones (ej. WinError 10054)."""
+    try:
+        if hasattr(conn, "is_connected") and not conn.is_connected():
+            cnx_int = getattr(conn, "_cnx", conn)
+            if hasattr(cnx_int, "reconnect"):
+                cnx_int.reconnect(attempts=3, delay=1)
+        conn.ping(reconnect=True, attempts=3, delay=1)
+        return
+    except Exception:
+        cnx_int = getattr(conn, "_cnx", conn)
+        if hasattr(cnx_int, "reconnect"):
+            cnx_int.reconnect(attempts=3, delay=1)
+        conn.ping(reconnect=True, attempts=2, delay=1)
+
+
+def _cerrar_conexion_seguro(conn):
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        try:
+            cnx_int = getattr(conn, "_cnx", None)
+            if cnx_int is not None and hasattr(cnx_int, "reconnect"):
+                cnx_int.reconnect(attempts=1, delay=0)
+                conn.close()
+        except Exception:
+            pass
+
+
 def conectar_db():
     global db_pool
     if db_pool is None:
@@ -208,17 +261,21 @@ def conectar_db():
         conn = None
         try:
             conn = db_pool.get_connection()
-            conn.ping(reconnect=True, attempts=2, delay=1)
+            _asegurar_conexion_viva(conn)
             return conn
         except Exception as ex_conn:
             ultimo_error = ex_conn
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+            _cerrar_conexion_seguro(conn)
             if intento < 2:
                 time.sleep(0.3)
+
+    if ultimo_error is not None and _es_error_desconexion_mysql(ultimo_error):
+        try:
+            conn_directa = mysql.connector.connect(**DB_CONFIG)
+            _asegurar_conexion_viva(conn_directa)
+            return conn_directa
+        except Exception as ex_dir:
+            ultimo_error = ex_dir
 
     logger.error("Pool de conexiones MySQL agotado o no disponible tras 2 reintentos: %s", ultimo_error)
     raise RuntimeError(
@@ -228,8 +285,16 @@ def conectar_db():
 @contextmanager
 def obtener_cursor(commit=False):
     conn = conectar_db()
-    cursor = conn.cursor(buffered=True)
+    cursor = None
     try:
+        try:
+            cursor = conn.cursor(buffered=True)
+        except Exception as ex_cur:
+            if _es_error_desconexion_mysql(ex_cur):
+                _asegurar_conexion_viva(conn)
+                cursor = conn.cursor(buffered=True)
+            else:
+                raise
         yield cursor
         if commit:
             conn.commit()
@@ -241,14 +306,12 @@ def obtener_cursor(commit=False):
                 print(f"Error en rollback: {ex_rollback}")
         raise
     finally:
-        try:
-            cursor.close()
-        except Exception:
-            pass
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        _cerrar_conexion_seguro(conn)
 
 def inicializar_tablas():
     """
@@ -380,6 +443,10 @@ def inicializar_tablas():
                     precio_uni_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_caja_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_caja_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                    calc_empaque VARCHAR(80) NULL DEFAULT NULL,
+                    calc_unidades INT NULL DEFAULT NULL,
+                    calc_moneda VARCHAR(10) NULL DEFAULT NULL,
+                    calc_costo_empaque DECIMAL(10,4) NULL DEFAULT NULL,
                     creado_en TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     INDEX idx_prod_nombre (nombre),
                     INDEX idx_prod_codigo (codigo_barras),
@@ -398,6 +465,7 @@ def inicializar_tablas():
                     cursor.execute(sql_alter_prod)
                 except Exception:
                     pass
+            asegurar_columnas_calculadora_productos(cursor)
 
             try:
                 cursor.execute("SELECT COUNT(*) FROM productos WHERE orden = 0")
@@ -500,20 +568,17 @@ def inicializar_tablas():
                     tipo_comprobante VARCHAR(50) DEFAULT 'Factura',
                     numero_comprobante VARCHAR(60) DEFAULT '',
                     estado_pago VARCHAR(30) DEFAULT 'PAGADO',
+                    condicion_inicial VARCHAR(20) DEFAULT NULL,
                     total_compra DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    total_pen DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    total_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    monto_pagado_pen DECIMAL(12,2) NOT NULL DEFAULT 0.00,
+                    monto_pagado_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
                     moneda VARCHAR(10) DEFAULT 'USD',
                     almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal',
                     INDEX idx_comp_fecha (fecha_compra)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
-            for sql_alter_comp in (
-                "ALTER TABLE compras ADD COLUMN moneda VARCHAR(10) DEFAULT 'USD'",
-                "ALTER TABLE compras ADD COLUMN almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal'",
-            ):
-                try:
-                    cursor.execute(sql_alter_comp)
-                except Exception:
-                    pass
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS lotes_ingreso (
                     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -525,10 +590,12 @@ def inicializar_tablas():
                     stock_restante INT NOT NULL DEFAULT 1,
                     precio_compra_caja DECIMAL(12,2) NOT NULL DEFAULT 0.00,
                     costo_unitario DECIMAL(12,4) NOT NULL DEFAULT 0.0000,
+                    moneda VARCHAR(10) DEFAULT 'PEN',
                     INDEX idx_lote_prod (id_producto),
                     INDEX idx_lote_compra (id_compra)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
+            asegurar_esquema_compras_credito(cursor)
 
             # 9. TABLA: VENTAS (Cabecera de Transacciones y Finanzas)
             cursor.execute("""
@@ -881,6 +948,182 @@ def inicializar_tablas():
             print("[INFO] Esquema de Base de Datos verificado e inicializado correctamente.")
     except Exception as ex:
         print(f"[ERROR CRÍTICO] Fallo al inicializar tablas en MySQL: {ex}")
+
+
+def asegurar_columnas_calculadora_productos(cursor=None):
+    """
+    Agrega de forma idempotente las columnas opcionales de persistencia de la
+    calculadora de costos en `productos`, verificando `INFORMATION_SCHEMA.COLUMNS`.
+    """
+    columnas_calc = (
+        ("calc_empaque", "VARCHAR(80) NULL"),
+        ("calc_unidades", "INT NULL"),
+        ("calc_moneda", "VARCHAR(10) NULL"),
+        ("calc_costo_empaque", "DECIMAL(10,4) NULL"),
+    )
+
+    def _migrar_en_cursor(cur):
+        cur.execute(
+            """SELECT COLUMN_NAME
+               FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA = DATABASE()
+                 AND TABLE_NAME = 'productos'"""
+        )
+        existentes = {str(fila[0]).lower() for fila in cur.fetchall() if fila and fila[0]}
+        for col_nombre, col_def in columnas_calc:
+            if col_nombre.lower() not in existentes:
+                cur.execute(f"ALTER TABLE productos ADD COLUMN {col_nombre} {col_def}")
+
+    try:
+        if cursor is not None:
+            _migrar_en_cursor(cursor)
+        else:
+            with obtener_cursor(commit=True) as cur_mig:
+                _migrar_en_cursor(cur_mig)
+    except Exception as ex_calc_col:
+        logger.warning(
+            "[AVISO] No se pudieron verificar/crear columnas de calculadora en productos: %s",
+            ex_calc_col
+        )
+
+
+def asegurar_esquema_compras_credito(cursor=None):
+    """
+    Migración idempotente vía INFORMATION_SCHEMA para compras multimoneda (PEN/USD/MIXTO)
+    y cuentas por pagar (CREDITO/PRESTADO/PARCIAL/PAGADO + tabla pagos_compras).
+    """
+    def _migrar_en_cursor(cur):
+        # 1. Columnas de cabecera en `compras`
+        cur.execute(
+            """SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH
+               FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA = DATABASE()
+                 AND TABLE_NAME = 'compras'"""
+        )
+        cols_compras = {
+            str(fila[0]).lower(): (str(fila[1] or "").lower(), fila[2])
+            for fila in cur.fetchall()
+            if fila and fila[0]
+        }
+
+        if "moneda" not in cols_compras:
+            cur.execute("ALTER TABLE compras ADD COLUMN moneda VARCHAR(10) DEFAULT 'USD'")
+        else:
+            dt_m, len_m = cols_compras["moneda"]
+            if dt_m == "enum" or (len_m is not None and int(len_m) < 10):
+                cur.execute("ALTER TABLE compras MODIFY COLUMN moneda VARCHAR(10) DEFAULT 'USD'")
+
+        if "almacen_destino" not in cols_compras:
+            cur.execute("ALTER TABLE compras ADD COLUMN almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal'")
+
+        if "estado_pago" not in cols_compras:
+            cur.execute("ALTER TABLE compras ADD COLUMN estado_pago VARCHAR(20) DEFAULT 'PAGADO'")
+        else:
+            dt_ep, len_ep = cols_compras["estado_pago"]
+            if dt_ep == "enum" or (len_ep is not None and int(len_ep) < 20):
+                cur.execute("ALTER TABLE compras MODIFY COLUMN estado_pago VARCHAR(20) DEFAULT 'PAGADO'")
+
+        for col_nom, col_def in (
+            ("total_pen", "DECIMAL(12,2) DEFAULT 0"),
+            ("total_usd", "DECIMAL(12,2) DEFAULT 0"),
+            ("monto_pagado_pen", "DECIMAL(12,2) DEFAULT 0"),
+            ("monto_pagado_usd", "DECIMAL(12,2) DEFAULT 0"),
+            ("condicion_inicial", "VARCHAR(20) DEFAULT NULL"),
+        ):
+            if col_nom not in cols_compras:
+                cur.execute(f"ALTER TABLE compras ADD COLUMN {col_nom} {col_def}")
+
+        # 2. Columna `moneda` en detalle `lotes_ingreso`
+        cur.execute(
+            """SELECT COLUMN_NAME
+               FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA = DATABASE()
+                 AND TABLE_NAME = 'lotes_ingreso'"""
+        )
+        cols_lotes = {str(fila[0]).lower() for fila in cur.fetchall() if fila and fila[0]}
+        lotes_moneda_agregada = False
+        if "moneda" not in cols_lotes:
+            cur.execute("ALTER TABLE lotes_ingreso ADD COLUMN moneda VARCHAR(10) DEFAULT 'PEN'")
+            lotes_moneda_agregada = True
+
+        # 3. Tabla `pagos_compras`
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS pagos_compras (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                compra_id INT NOT NULL,
+                fecha DATETIME NOT NULL,
+                moneda VARCHAR(10) NOT NULL,
+                monto DECIMAL(12,2) NOT NULL,
+                metodo_pago VARCHAR(40) NULL,
+                nota VARCHAR(255) NULL,
+                usuario VARCHAR(80) NULL,
+                INDEX idx_pagos_compras_compra (compra_id),
+                INDEX idx_pagos_compras_fecha (fecha)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+
+        # 4. Normalización segura e idempotente de registros históricos
+        try:
+            cur.execute("""
+                UPDATE compras
+                SET total_usd = CASE WHEN UPPER(TRIM(COALESCE(moneda, 'USD'))) IN ('USD', '$') THEN total_compra ELSE 0 END,
+                    total_pen = CASE WHEN UPPER(TRIM(COALESCE(moneda, 'USD'))) IN ('USD', '$') THEN 0 ELSE total_compra END,
+                    monto_pagado_usd = CASE
+                        WHEN UPPER(TRIM(COALESCE(moneda, 'USD'))) IN ('USD', '$')
+                         AND UPPER(TRIM(COALESCE(estado_pago, 'PAGADO'))) = 'PAGADO'
+                        THEN total_compra
+                        ELSE COALESCE(monto_pagado_usd, 0)
+                    END,
+                    monto_pagado_pen = CASE
+                        WHEN UPPER(TRIM(COALESCE(moneda, 'USD'))) NOT IN ('USD', '$')
+                         AND UPPER(TRIM(COALESCE(estado_pago, 'PAGADO'))) = 'PAGADO'
+                        THEN total_compra
+                        ELSE COALESCE(monto_pagado_pen, 0)
+                    END
+                WHERE COALESCE(total_pen, 0) = 0
+                  AND COALESCE(total_usd, 0) = 0
+                  AND COALESCE(total_compra, 0) > 0
+            """)
+        except Exception:
+            pass
+
+        try:
+            cur.execute("""
+                UPDATE compras
+                SET condicion_inicial = CASE
+                    WHEN UPPER(TRIM(COALESCE(estado_pago, 'PAGADO'))) IN ('CREDITO', 'PRESTADO', 'PAGADO')
+                    THEN UPPER(TRIM(estado_pago))
+                    ELSE 'CREDITO'
+                END
+                WHERE condicion_inicial IS NULL OR TRIM(condicion_inicial) = ''
+            """)
+        except Exception:
+            pass
+
+        if lotes_moneda_agregada:
+            try:
+                cur.execute("""
+                    UPDATE lotes_ingreso l
+                    JOIN compras c ON l.id_compra = c.id
+                    SET l.moneda = CASE
+                        WHEN UPPER(TRIM(COALESCE(c.moneda, 'PEN'))) IN ('USD', '$') THEN 'USD'
+                        ELSE 'PEN'
+                    END
+                """)
+            except Exception:
+                pass
+
+    try:
+        if cursor is not None:
+            _migrar_en_cursor(cursor)
+        else:
+            with obtener_cursor(commit=True) as cur_mig:
+                _migrar_en_cursor(cur_mig)
+    except Exception as ex_mig_comp:
+        logger.warning(
+            "[AVISO] No se pudo verificar/migrar esquema de compras multimoneda/crédito: %s",
+            ex_mig_comp
+        )
 
 
 def _asegurar_columnas_turno_caja(cursor):

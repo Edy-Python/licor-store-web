@@ -852,7 +852,7 @@ def exportar_cierre_turno_pdf(page: ft.Page, id_cierre):
         fila_cie_item("Yape:", f"S/ {float(c_vyp):.2f}")
         fila_cie_item("Transferencias:", f"S/ {float(c_vtr):.2f}")
         fila_cie_item("Tarjetas:", f"S/ {float(c_vta):.2f}")
-        fila_cie_item("Dólares Físicos:", f"$ {float(c_vusd):.2f}")
+        fila_cie_item("Dólares:", f"$ {float(c_vusd):.2f}")
 
         if c_obs and str(c_obs).strip():
             pdf.ln(2)
