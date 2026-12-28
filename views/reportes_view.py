@@ -959,16 +959,28 @@ class ReportesView(ft.Container):
 
                     cursor.execute("UPDATE ventas SET estado = 'Anulada' WHERE id_venta = %s AND estado != 'Anulada'", (id_v,))
 
-                    cursor.execute("SELECT id_producto, cantidad, tipo_empaque FROM detalles_venta WHERE id_venta = %s", (id_v,))
+                    cursor.execute(
+                        "SELECT id_producto, cantidad, tipo_empaque, unidades_contenidas FROM detalles_venta WHERE id_venta = %s",
+                        (id_v,)
+                    )
                     detalles = cursor.fetchall()
 
+                    devoluciones_por_id: dict[int, int] = {}
                     for det in detalles:
-                        id_p, cant, emp = int(det[0]), int(det[1] or 0), str(det[2] or "Unidad")
-                        factor = self._resolver_factor_empaque(id_p, emp)
-                        devolucion = cant * factor
+                        id_p = int(det[0])
+                        cant = int(det[1] or 0)
+                        emp = str(det[2] or "Unidad")
+                        try:
+                            unids_hist = int(det[3]) if det[3] is not None else 0
+                        except (TypeError, ValueError):
+                            unids_hist = 0
+                        factor = unids_hist if unids_hist > 0 else self._resolver_factor_empaque(id_p, emp)
+                        devoluciones_por_id[id_p] = devoluciones_por_id.get(id_p, 0) + (cant * factor)
+
+                    for id_p in sorted(devoluciones_por_id.keys()):
                         cursor.execute(
                             "UPDATE productos SET stock = stock + %s WHERE id_producto = %s",
-                            (devolucion, id_p)
+                            (devoluciones_por_id[id_p], id_p)
                         )
 
                 # Sincronizar inmediatamente DataManager y las vistas por almacén / sucursal

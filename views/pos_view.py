@@ -706,6 +706,87 @@ class DataManager:
             logger.exception("[DataManager] Error recargando clientes: %s", ex)
 
     @classmethod
+    def actualizar_o_insertar_cliente_memoria(cls, cliente_data: dict):
+        """Actualiza o inserta en memoria un único cliente tras una venta sin recargar toda la tabla."""
+        if not isinstance(cliente_data, dict):
+            return
+        c_id = str(cliente_data.get("id") or "").strip() or None
+        t_doc = str(cliente_data.get("tipo_documento") or "DNI").strip()
+        n_doc = str(cliente_data.get("numero_documento") or "").strip()
+        if n_doc == "00000000" or n_doc.startswith("SD-"):
+            n_doc = ""
+        nom = str(cliente_data.get("nombre_razon_social") or "").strip()
+        cel = str(cliente_data.get("celular") or "").strip()
+        direc = str(cliente_data.get("direccion") or "Tacna").strip() or "Tacna"
+
+        if not nom and not n_doc and not cel:
+            return
+        if nom.upper() == "VARIOS" and not n_doc and not cel:
+            return
+
+        t_doc_norm = t_doc if t_doc in ("DNI", "RUC", "CE", "Pasaporte", "PTP") else "DNI"
+        n_doc_l = n_doc.lower()
+        nom_l = nom.lower()
+        cel_l = cel.lower()
+
+        with cls._lock:
+            idx_match = None
+            if c_id:
+                for idx, c in enumerate(cls.clientes):
+                    if c.get("id") == c_id:
+                        idx_match = idx
+                        break
+            if idx_match is None and n_doc_l:
+                for idx, c in enumerate(cls.clientes):
+                    if c.get("_doc_lower") == n_doc_l:
+                        idx_match = idx
+                        break
+            if idx_match is None and not n_doc_l and cel_l:
+                for idx, c in enumerate(cls.clientes):
+                    if c.get("_cel_lower") == cel_l:
+                        idx_match = idx
+                        break
+            if idx_match is None and not n_doc_l and nom_l and nom.upper() != "VARIOS":
+                for idx, c in enumerate(cls.clientes):
+                    if c.get("_nom_lower") == nom_l:
+                        idx_match = idx
+                        break
+
+            if idx_match is not None:
+                prev = cls.clientes[idx_match]
+                final_id = c_id or prev.get("id")
+                final_doc = n_doc or prev.get("numero_documento", "")
+                final_tdoc = t_doc_norm if n_doc else (prev.get("tipo_documento") or t_doc_norm)
+                final_nom = nom if (nom and nom.upper() != "VARIOS") else (prev.get("nombre_razon_social") or nom)
+                final_cel = cel or prev.get("celular", "")
+                final_dir = direc or prev.get("direccion") or "Tacna"
+                cls.clientes[idx_match] = {
+                    "id": final_id,
+                    "tipo_documento": final_tdoc,
+                    "numero_documento": final_doc,
+                    "nombre_razon_social": final_nom,
+                    "celular": final_cel,
+                    "direccion": final_dir,
+                    "_doc_lower": final_doc.lower(),
+                    "_nom_lower": final_nom.lower(),
+                    "_cel_lower": final_cel.lower(),
+                    "_search_blob": f"{final_doc.lower()} {final_nom.lower()} {final_cel.lower()}"
+                }
+            else:
+                cls.clientes.insert(0, {
+                    "id": c_id,
+                    "tipo_documento": t_doc_norm,
+                    "numero_documento": n_doc,
+                    "nombre_razon_social": nom,
+                    "celular": cel,
+                    "direccion": direc,
+                    "_doc_lower": n_doc_l,
+                    "_nom_lower": nom_l,
+                    "_cel_lower": cel_l,
+                    "_search_blob": f"{n_doc_l} {nom_l} {cel_l}"
+                })
+
+    @classmethod
     def recargar_almacenes(cls):
         """Recarga la lista de almacenes en memoria."""
         try:
@@ -2234,6 +2315,7 @@ class PosView(ft.Container):
         Registra o actualiza al cliente en la BD durante una venta o proforma.
         Soporta clientes nuevos SIN DNI/RUC guardando numero_documento como NULL (o vacío).
         """
+        self._ultimo_cliente_crm_guardado = None
         tipo_doc = self.dropdown_tipo_doc.value if self.dropdown_tipo_doc.value else "DNI"
         raw_dni = (self.input_dni.value or "").strip()
         if raw_dni in ("00000000", "-") or tipo_doc == "Sin Doc.":
@@ -2263,12 +2345,21 @@ class PosView(ft.Container):
                     (nom_cli, nom_cli, tipo_doc, raw_dni, nom_cli, nom_cli, cel_cli, cel_cli, dir_cli, dni_pk)
                 )
             else:
+                dni_pk = raw_dni[:20]
                 cursor.execute(
                     """INSERT INTO clientes
                        (dni, nombre, tipo_documento, numero_documento, nombre_razon_social, celular, direccion)
                        VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                    (raw_dni[:20], nom_cli, tipo_doc, raw_dni, nom_cli, cel_cli, dir_cli)
+                    (dni_pk, nom_cli, tipo_doc, raw_dni, nom_cli, cel_cli, dir_cli)
                 )
+            self._ultimo_cliente_crm_guardado = {
+                "id": dni_pk,
+                "tipo_documento": tipo_doc,
+                "numero_documento": raw_dni,
+                "nombre_razon_social": nom_cli,
+                "celular": cel_cli,
+                "direccion": dir_cli,
+            }
             return None, tipo_doc, raw_dni, nom_cli, dir_cli
 
         dni_encontrado = None
@@ -2330,6 +2421,14 @@ class PosView(ft.Container):
             )
             dni_encontrado = dni_gen[:20]
 
+        self._ultimo_cliente_crm_guardado = {
+            "id": dni_encontrado,
+            "tipo_documento": tipo_doc,
+            "numero_documento": "",
+            "nombre_razon_social": nom_cli,
+            "celular": cel_cli,
+            "direccion": dir_cli,
+        }
         return None, tipo_doc, "", nom_cli, dir_cli
 
     # --- LÓGICA DE CATEGORÍAS DINÁMICAS Y BÚSQUEDA EN MEMORIA ---
@@ -3591,17 +3690,34 @@ class PosView(ft.Container):
             else:
                 self.alerta_stock_insuf_cobro.visible = False
 
-    def _faltantes_stock_bd(self, cursor, bloquear: bool = False) -> list[tuple[int, str, int, int]]:
-        """Verifica en MySQL (opcionalmente FOR UPDATE) el stock agregado por producto del carrito."""
+    def _bloquear_productos_carrito_bd(self, cursor, ids_productos, bloquear: bool = True) -> dict[int, tuple]:
+        """Consulta en una sola sentencia los productos ordenados por id_producto para evitar deadlocks."""
+        ids_ordenados = sorted({int(i) for i in ids_productos})
+        if not ids_ordenados:
+            return {}
+        placeholders = ", ".join(["%s"] * len(ids_ordenados))
+        sql = (
+            f"SELECT id_producto, nombre, stock, "
+            f"costo_uni_pen, costo_uni_usd, costo_caja_pen, costo_caja_usd "
+            f"FROM productos WHERE id_producto IN ({placeholders}) ORDER BY id_producto"
+            + (" FOR UPDATE" if bloquear else "")
+        )
+        cursor.execute(sql, tuple(ids_ordenados))
+        return {int(r[0]): r for r in cursor.fetchall()}
+
+    def _faltantes_stock_bd(self, cursor, bloquear: bool = False, productos_bd: dict[int, tuple] | None = None) -> list[tuple[int, str, int, int]]:
+        """Verifica en MySQL (opcionalmente FOR UPDATE en lote ordenado) el stock agregado por producto del carrito."""
+        req = self._requeridos_carrito()
+        if not req:
+            return []
+        if productos_bd is None:
+            productos_bd = self._bloquear_productos_carrito_bd(cursor, req.keys(), bloquear=bloquear)
         faltantes = []
-        for id_p, (nombre, req_u) in self._requeridos_carrito().items():
-            cursor.execute(
-                "SELECT nombre, stock FROM productos WHERE id_producto = %s" + (" FOR UPDATE" if bloquear else ""),
-                (id_p,)
-            )
-            r = cursor.fetchone()
-            disp = int(r[1] or 0) if r else 0
-            nom = str(r[0]) if (r and r[0]) else nombre
+        for id_p in sorted(req.keys()):
+            nombre, req_u = req[id_p]
+            r = productos_bd.get(id_p)
+            disp = int(r[2] or 0) if r else 0
+            nom = str(r[1]) if (r and r[1]) else nombre
             if req_u > disp:
                 faltantes.append((id_p, nom, disp, req_u))
         return faltantes
@@ -4139,6 +4255,7 @@ class PosView(ft.Container):
             descuentos_por_id = {}
             costo_total_ticket_pen = 0.0
             costo_total_ticket_usd = 0.0
+            cliente_crm_tx = None
 
             with obtener_cursor(commit=True) as cursor:
                 caja_abierta_tx = obtener_caja_abierta(cursor=cursor)
@@ -4173,11 +4290,16 @@ class PosView(ft.Container):
                             "Cancele la vinculación para vender como venta normal."
                         )
 
-                faltantes_tx = self._faltantes_stock_bd(cursor, bloquear=True)
+                ids_carrito = sorted({int(row.cells[0].content.content.value) for row in self.tabla_carrito.rows})
+                productos_bloqueados = self._bloquear_productos_carrito_bd(cursor, ids_carrito, bloquear=True)
+
+                faltantes_tx = self._faltantes_stock_bd(cursor, bloquear=False, productos_bd=productos_bloqueados)
                 if faltantes_tx:
                     raise ValueError(
                         "⛔ Stock insuficiente, venta rechazada:\n" + self._texto_faltantes(faltantes_tx)
                     )
+
+                stock_disponible_tx = {pid: int(r[2] or 0) for pid, r in productos_bloqueados.items()}
 
                 for row in self.tabla_carrito.rows:
                     id_prod = int(row.cells[0].content.content.value)
@@ -4188,30 +4310,25 @@ class PosView(ft.Container):
                     p_unit = float(row.cells[5].content.value)
                     sub_pen = self._leer_monto_celda(row.cells[6])
                     sub_usd = self._leer_monto_celda(row.cells[7])
-                    unidades_empaque = self._obtener_unidades_fila(row)
+                    unidades_empaque = max(1, int(self._obtener_unidades_fila(row) or 1))
                     descuento_stock = unidades_empaque * cant
                     meta_fila = row.data if (hasattr(row, "data") and isinstance(row.data, dict)) else {}
                     tc_item_aplicado = None
                     if meta_fila.get("convertido_por_tc") is True:
                         tc_item_aplicado = round(float(meta_fila.get("tc_aplicado") or tc_venta), 3)
 
-                    cursor.execute("""
-                        SELECT nombre, stock,
-                               costo_uni_pen, costo_uni_usd,
-                               costo_caja_pen, costo_caja_usd
-                        FROM productos WHERE id_producto = %s FOR UPDATE
-                    """, (id_prod,))
-                    resultado = cursor.fetchone()
-
-                    if not resultado or resultado[1] < descuento_stock:
-                        nombre_prod = resultado[0] if resultado else f"ID {id_prod}"
+                    resultado = productos_bloqueados.get(id_prod)
+                    disp_actual = stock_disponible_tx.get(id_prod, 0)
+                    if not resultado or disp_actual < descuento_stock:
+                        nombre_prod = resultado[1] if resultado else f"ID {id_prod}"
                         raise ValueError(
                             f"⛔ Stock insuficiente para '{nombre_prod}'. "
-                            f"Disponible: {resultado[1] if resultado else 0}, solicitado: {descuento_stock}."
+                            f"Disponible: {disp_actual}, solicitado: {descuento_stock}."
                         )
+                    stock_disponible_tx[id_prod] = disp_actual - descuento_stock
 
-                    c_uni_pen, c_uni_usd = float(resultado[2] or 0.0), float(resultado[3] or 0.0)
-                    c_caja_pen, c_caja_usd = float(resultado[4] or 0.0), float(resultado[5] or 0.0)
+                    c_uni_pen, c_uni_usd = float(resultado[3] or 0.0), float(resultado[4] or 0.0)
+                    c_caja_pen, c_caja_usd = float(resultado[5] or 0.0), float(resultado[6] or 0.0)
 
                     if empaque_lbl == "Empaque" and unidades_empaque == 1 and (c_caja_pen > 0 or c_caja_usd > 0):
                         c_u_pen, c_u_usd = c_caja_pen, c_caja_usd
@@ -4219,24 +4336,27 @@ class PosView(ft.Container):
                         c_u_pen = c_caja_pen if (c_uni_pen <= 0 and c_caja_pen > 0 and unidades_empaque > 1) else (c_uni_pen * unidades_empaque)
                         c_u_usd = c_caja_usd if (c_uni_usd <= 0 and c_caja_usd > 0 and unidades_empaque > 1) else (c_uni_usd * unidades_empaque)
 
-                    # Conversión de costo multimoneda para exactitud de Utilidad Neta
+                    # Conversión de costo multimoneda para exactitud de Utilidad Neta (precisión 4 decimales)
                     if sub_pen > 0 and c_u_pen <= 0 and c_u_usd > 0:
-                        c_u_pen = round(c_u_usd * (tc_item_aplicado or tc_venta), 2)
+                        c_u_pen = round(c_u_usd * (tc_item_aplicado or tc_venta), 4)
                     elif sub_usd > 0 and c_u_usd <= 0 and c_u_pen > 0 and tc_venta > 0:
-                        c_u_usd = round(c_u_pen / tc_venta, 2)
+                        c_u_usd = round(c_u_pen / tc_venta, 4)
+                    c_u_pen = round(c_u_pen, 4)
+                    c_u_usd = round(c_u_usd, 4)
 
                     if sub_pen > 0:
                         costo_total_ticket_pen += c_u_pen * cant
                     if sub_usd > 0:
                         costo_total_ticket_usd += c_u_usd * cant
 
-                    items.append((id_prod, empaque_lbl, cant, p_unit, sub_pen, sub_usd, descuento_stock, c_u_pen, c_u_usd, tc_item_aplicado))
+                    items.append((id_prod, empaque_lbl, cant, unidades_empaque, p_unit, sub_pen, sub_usd, descuento_stock, c_u_pen, c_u_usd, tc_item_aplicado))
                     descuentos_por_id[id_prod] = descuentos_por_id.get(id_prod, 0) + descuento_stock
 
                 utilidad_neta_pen = round(t_pen - costo_total_ticket_pen, 2) if t_pen > 0 else 0.00
                 utilidad_neta_usd = round(t_usd_final - costo_total_ticket_usd, 2) if t_usd_final > 0 else 0.00
 
                 id_cliente, _, num_doc, nom_cli, dir_cli = self._guardar_o_actualizar_cliente_crm(cursor)
+                cliente_crm_tx = self._ultimo_cliente_crm_guardado
                 cel_cli = (self.input_celular.value or "").strip()
                 codigo_ticket_tmp = f"TMP-{secrets.token_hex(8)}"
 
@@ -4279,17 +4399,19 @@ class PosView(ft.Container):
                         (id_venta, id_pf_vinculada)
                     )
 
-                for id_prod, empaque, cant, p_unit, sub_pen, sub_usd, desc_stock, c_pen, c_usd, tc_item in items:
+                for id_prod, empaque, cant, unidades_emp, p_unit, sub_pen, sub_usd, desc_stock, c_pen, c_usd, tc_item in items:
                     cursor.execute(
                         """INSERT INTO detalles_venta
-                           (id_venta, id_producto, tipo_empaque, cantidad, precio_unitario,
+                           (id_venta, id_producto, tipo_empaque, unidades_contenidas, cantidad, precio_unitario,
                             subtotal_pen, subtotal_usd, costo_unitario_pen, costo_unitario_usd, tipo_cambio_aplicado)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                        (id_venta, id_prod, empaque, cant, p_unit, sub_pen, sub_usd, c_pen, c_usd, tc_item)
+                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (id_venta, id_prod, empaque, max(1, int(unidades_emp or 1)), cant, p_unit, sub_pen, sub_usd, c_pen, c_usd, tc_item)
                     )
+
+                for id_prod in sorted(descuentos_por_id.keys()):
                     cursor.execute(
                         "UPDATE productos SET stock = stock - %s WHERE id_producto = %s",
-                        (desc_stock, id_prod)
+                        (descuentos_por_id[id_prod], id_prod)
                     )
 
                 # Si es Venta a Crédito y el cliente dejó Abono Inicial (en Soles o Dólares), registrarlo en pagos_credito
@@ -4341,7 +4463,8 @@ class PosView(ft.Container):
 
             # 5. Actualizar Caché en Memoria tras escritura real
             DataManager.actualizar_stock_memoria(descuentos_por_id)
-            DataManager.recargar_clientes()
+            if cliente_crm_tx:
+                DataManager.actualizar_o_insertar_cliente_memoria(cliente_crm_tx)
             if condicion == "Crédito":
                 DataManager.recargar_alertas_vencimiento()
 

@@ -1,12 +1,22 @@
 import flet as ft
+import hmac
 import pandas as pd
 import logging
 import os
 import secrets
-from database import obtener_cursor, hash_password, verify_password
+from datetime import datetime, timedelta
+from database import (
+    obtener_cursor,
+    hash_password,
+    verify_password,
+    obtener_control_suscripcion,
+    actualizar_control_suscripcion,
+    registrar_pago_cuota_suscripcion,
+)
 from time_service import ahora_local
 from ui_theme import (
     CANVAS_BG,
+    CARD_BG,
     CARD_BORDER,
     DANGER,
     PRIMARY,
@@ -15,6 +25,7 @@ from ui_theme import (
     TEXT_PRIMARY,
     TEXT_SECONDARY,
     card_container,
+    outline_btn,
     primary_btn,
     section_header,
     status_pill,
@@ -28,10 +39,11 @@ from .pos_view import DataManager
 logger = logging.getLogger("likio.config")
 
 class ConfigView(ft.Container):
-    def __init__(self, page: ft.Page, fn_actualizar_nombre_negocio=None):
+    def __init__(self, page: ft.Page, fn_actualizar_nombre_negocio=None, fn_preview_aviso=None):
         super().__init__()
         self.page = page
         self.fn_actualizar_nombre_negocio = fn_actualizar_nombre_negocio
+        self.fn_preview_aviso = fn_preview_aviso
         self.visible = False
         
         self.padding = 20
@@ -772,9 +784,368 @@ class ConfigView(ft.Container):
                 self.tab_usuarios,
                 self.tab_backup,
                 self.tab_perfil,
+                ft.Container(
+                    padding=ft.padding.only(top=8),
+                    content=ft.Row(
+                        [
+                            ft.TextButton(
+                                "Licencia y Soporte del Sistema",
+                                icon=ft.icons.ADMIN_PANEL_SETTINGS,
+                                style=ft.ButtonStyle(color=TEXT_MUTED),
+                                on_click=self.abrir_acceso_proveedor,
+                            )
+                        ],
+                        alignment=ft.MainAxisAlignment.END,
+                    ),
+                ),
             ],
             spacing=16,
         )
+
+    def _obtener_pin_proveedor(self) -> str:
+        return os.getenv("PROVEEDOR_PIN", "").strip()
+
+    def abrir_acceso_proveedor(self, e=None):
+        pin_configurado = bool(self._obtener_pin_proveedor())
+        lbl_error = ft.Text(
+            "" if pin_configurado else "PROVEEDOR_PIN no configurado en el servidor",
+            size=12,
+            color=DANGER,
+            visible=not pin_configurado,
+        )
+
+        def _validar_pin(ev=None):
+            pin_esperado = os.getenv("PROVEEDOR_PIN", "").strip()
+            if not pin_esperado:
+                input_pin.value = ""
+                lbl_error.value = "PROVEEDOR_PIN no configurado en el servidor"
+                lbl_error.visible = True
+                self.page.update()
+                return
+            ingresado = input_pin.value or ""
+            if ingresado and hmac.compare_digest(ingresado, pin_esperado):
+                input_pin.value = ""
+                self.page.close(dlg_pin)
+                self.abrir_modal_proveedor()
+            else:
+                input_pin.value = ""
+                lbl_error.value = "Clave maestra incorrecta."
+                lbl_error.visible = True
+                self.page.update()
+
+        input_pin = style_input(
+            ft.TextField(
+                label="Clave Maestra de Proveedor",
+                password=True,
+                can_reveal_password=True,
+                autofocus=True,
+                on_submit=_validar_pin,
+            )
+        )
+
+        dlg_pin = ft.AlertDialog(
+            modal=True,
+            bgcolor=CARD_BG,
+            shape=ft.RoundedRectangleBorder(radius=14),
+            title=ft.Row(
+                [
+                    ft.Icon(ft.icons.ADMIN_PANEL_SETTINGS, size=20, color=PRIMARY),
+                    ft.Text("Acceso de Proveedor", size=16, weight=ft.FontWeight.W_700, color=TEXT_PRIMARY),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            content=ft.Container(
+                width=360,
+                content=ft.Column(
+                    [
+                        ft.Text(
+                            "Ingresa la clave maestra para gestionar la suscripción del sistema.",
+                            size=12,
+                            color=TEXT_SECONDARY,
+                        ),
+                        input_pin,
+                        lbl_error,
+                    ],
+                    spacing=10,
+                    tight=True,
+                ),
+            ),
+            actions_alignment=ft.MainAxisAlignment.END,
+            actions=[
+                ft.TextButton("Cancelar", on_click=lambda ev: self.page.close(dlg_pin)),
+                primary_btn("Ingresar", icon=ft.icons.LOCK_OPEN, on_click=_validar_pin, height=38),
+            ],
+        )
+        self.page.open(dlg_pin)
+
+    def abrir_modal_proveedor(self):
+        try:
+            datos_init = obtener_control_suscripcion()
+        except Exception as ex:
+            logger.warning("Error abriendo panel de proveedor: %s", ex)
+            self.page.open(
+                ft.SnackBar(
+                    ft.Text("No se pudo cargar el control de suscripción.", color=ft.colors.WHITE),
+                    bgcolor=ft.colors.RED,
+                )
+            )
+            return
+
+        contenedor_estado_pill = ft.Container()
+        lbl_resumen_cuotas = ft.Text("", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY)
+        lbl_resumen_venc = ft.Text("", size=13, weight=ft.FontWeight.W_600, color=TEXT_PRIMARY)
+
+        sw_activo = ft.Switch(label="Recordatorios activos", value=True, active_color=PRIMARY)
+        inp_venc = style_input(ft.TextField(hint_text="YYYY-MM-DD"))
+        inp_cuotas = style_input(ft.TextField(keyboard_type=ft.KeyboardType.NUMBER))
+        inp_total = style_input(ft.TextField(keyboard_type=ft.KeyboardType.NUMBER))
+        inp_dias = style_input(ft.TextField(keyboard_type=ft.KeyboardType.NUMBER))
+        inp_monto = style_input(ft.TextField(keyboard_type=ft.KeyboardType.NUMBER))
+        inp_moneda = style_input(ft.TextField(hint_text="S/ o $"))
+        inp_datos_pago = style_input(
+            ft.TextField(
+                multiline=True,
+                min_lines=2,
+                max_lines=3,
+                hint_text="Yape, Plin, cuenta bancaria o número de contacto...",
+            )
+        )
+
+        def _campo_modal(titulo: str, ctrl: ft.Control, expand: bool = False) -> ft.Column:
+            return ft.Column(
+                [
+                    ft.Text(titulo, size=11, weight=ft.FontWeight.W_600, color=TEXT_SECONDARY),
+                    ctrl,
+                ],
+                spacing=4,
+                tight=True,
+                expand=expand,
+            )
+
+        def _cargar_en_ui(d: dict):
+            activo = int(d.get("activo") or 0)
+            cuotas = int(d.get("cuotas_pagadas") or 0)
+            total = max(1, int(d.get("total_cuotas") or 12))
+            prox = d.get("proximo_vencimiento")
+            prox_iso = prox.strftime("%Y-%m-%d") if hasattr(prox, "strftime") else str(prox)[:10]
+            prox_fmt = prox.strftime("%d/%m/%Y") if hasattr(prox, "strftime") else prox_iso
+
+            if activo == 1 and cuotas < total:
+                contenedor_estado_pill.content = status_pill(
+                    "Activo", bg="#DCFCE7", fg="#15803D", border_color="#86EFAC"
+                )
+            else:
+                contenedor_estado_pill.content = status_pill(
+                    "Finalizado", bg="#F1F5F9", fg=TEXT_SECONDARY, border_color=CARD_BORDER
+                )
+
+            lbl_resumen_cuotas.value = f"Cuotas pagadas: {cuotas} / {total}"
+            lbl_resumen_venc.value = f"Próximo vencimiento: {prox_fmt}"
+
+            sw_activo.value = bool(activo)
+            inp_venc.value = prox_iso
+            inp_cuotas.value = str(cuotas)
+            inp_total.value = str(total)
+            inp_dias.value = str(int(d.get("dias_aviso") if d.get("dias_aviso") is not None else 3))
+            inp_monto.value = f"{float(d.get('monto_mensual') or 0.0):.2f}"
+            inp_moneda.value = str(d.get("moneda") or "S/")
+            inp_datos_pago.value = str(d.get("datos_pago") or "")
+
+        def _confirmar_pago_mes(ev):
+            try:
+                nuevo = registrar_pago_cuota_suscripcion()
+                _cargar_en_ui(nuevo)
+                cuotas_n = int(nuevo.get("cuotas_pagadas") or 0)
+                total_n = max(1, int(nuevo.get("total_cuotas") or 12))
+                prox_n = nuevo.get("proximo_vencimiento")
+                dias_av = int(nuevo.get("dias_aviso") if nuevo.get("dias_aviso") is not None else 3)
+                prox_fmt = prox_n.strftime("%d/%m/%Y") if hasattr(prox_n, "strftime") else str(prox_n)
+                if int(nuevo.get("activo") or 0) == 0 or cuotas_n >= total_n:
+                    msg = f"✅ Cuota {cuotas_n}/{total_n} confirmada. Plan completado; recordatorios finalizados."
+                else:
+                    hasta_dt = prox_n - timedelta(days=dias_av) if hasattr(prox_n, "strftime") else None
+                    hasta_txt = hasta_dt.strftime("%d/%m/%Y") if hasta_dt else prox_fmt
+                    msg = (
+                        f"✅ Pago del mes confirmado ({cuotas_n}/{total_n}). "
+                        f"Aviso silenciado hasta {hasta_txt} (próximo vencimiento: {prox_fmt})."
+                    )
+                self.page.open(ft.SnackBar(ft.Text(msg, color=ft.colors.WHITE), bgcolor="#16A34A", duration=6000))
+                self.page.update()
+            except Exception as ex:
+                logger.warning("Error registrando pago de cuota: %s", ex)
+                self.page.open(
+                    ft.SnackBar(ft.Text(f"❌ Error al confirmar pago: {ex}", color=ft.colors.WHITE), bgcolor=ft.colors.RED)
+                )
+
+        def _guardar_cambios_suscripcion(ev):
+            try:
+                fecha_txt = (inp_venc.value or "").strip()
+                fecha_valida = datetime.strptime(fecha_txt, "%Y-%m-%d").date()
+                cuotas_val = int((inp_cuotas.value or "0").strip())
+                total_val = int((inp_total.value or "12").strip())
+                dias_val = int((inp_dias.value or "3").strip())
+                monto_val = float((inp_monto.value or "0").strip().replace(",", "."))
+                moneda_val = ((inp_moneda.value or "S/").strip() or "S/")[:5]
+                datos_val = (inp_datos_pago.value or "").strip()[:255]
+                if cuotas_val < 0 or total_val < 1 or dias_val < 0 or monto_val < 0:
+                    raise ValueError("Los valores numéricos no pueden ser negativos (total cuotas >= 1).")
+            except Exception as ex_val:
+                self.page.open(
+                    ft.SnackBar(
+                        ft.Text(f"⚠️ Revisa los campos (fecha YYYY-MM-DD y números válidos): {ex_val}", color=ft.colors.WHITE),
+                        bgcolor=ft.colors.RED,
+                    )
+                )
+                return
+
+            try:
+                actualizado = actualizar_control_suscripcion(
+                    {
+                        "activo": 1 if sw_activo.value else 0,
+                        "proximo_vencimiento": fecha_valida,
+                        "cuotas_pagadas": cuotas_val,
+                        "total_cuotas": total_val,
+                        "dias_aviso": dias_val,
+                        "monto_mensual": monto_val,
+                        "moneda": moneda_val,
+                        "datos_pago": datos_val,
+                    }
+                )
+                _cargar_en_ui(actualizado)
+                self.page.open(
+                    ft.SnackBar(
+                        ft.Text("✅ Configuración de suscripción guardada.", color=ft.colors.WHITE),
+                        bgcolor="#16A34A",
+                    )
+                )
+                self.page.update()
+            except Exception as ex_db:
+                logger.warning("Error guardando control_suscripcion: %s", ex_db)
+                self.page.open(
+                    ft.SnackBar(ft.Text(f"❌ Error al guardar: {ex_db}", color=ft.colors.WHITE), bgcolor=ft.colors.RED)
+                )
+
+        def _vista_previa_aviso(ev):
+            if self.fn_preview_aviso:
+                self.fn_preview_aviso()
+            else:
+                fn_global = getattr(self.page, "fn_mostrar_aviso_suscripcion", None)
+                if callable(fn_global):
+                    fn_global(self.page, forzar_preview=True)
+
+        _cargar_en_ui(datos_init)
+
+        resumen_box = ft.Container(
+            bgcolor=TABLE_HEADER_BG,
+            border=ft.border.all(1, CARD_BORDER),
+            border_radius=10,
+            padding=12,
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Text("Estado de Suscripción", size=12, weight=ft.FontWeight.W_600, color=TEXT_SECONDARY),
+                            contenedor_estado_pill,
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        [lbl_resumen_cuotas, lbl_resumen_venc],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                ],
+                spacing=6,
+                tight=True,
+            ),
+        )
+
+        btn_confirmar_mes = ft.ElevatedButton(
+            "Confirmar Pago del Mes (+1 cuota y pasar al sig. mes)",
+            icon=ft.icons.CHECK_CIRCLE_OUTLINE,
+            height=42,
+            expand=True,
+            style=ft.ButtonStyle(
+                bgcolor="#16A34A",
+                color=ft.colors.WHITE,
+                elevation=0,
+                shape=ft.RoundedRectangleBorder(radius=8),
+            ),
+            on_click=_confirmar_pago_mes,
+        )
+
+        dlg_proveedor = ft.AlertDialog(
+            modal=True,
+            bgcolor=CARD_BG,
+            shape=ft.RoundedRectangleBorder(radius=16),
+            title=ft.Row(
+                [
+                    ft.Icon(ft.icons.ADMIN_PANEL_SETTINGS, size=22, color=PRIMARY),
+                    ft.Text(
+                        "Gestión de Suscripción (Proveedor)",
+                        size=17,
+                        weight=ft.FontWeight.W_700,
+                        color=TEXT_PRIMARY,
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            content=ft.Container(
+                width=520,
+                content=ft.Column(
+                    [
+                        resumen_box,
+                        ft.Row([btn_confirmar_mes]),
+                        sw_activo,
+                        ft.Row(
+                            [
+                                _campo_modal("Próximo vencimiento (YYYY-MM-DD)", inp_venc, expand=True),
+                                _campo_modal("Días de aviso previo (3)", inp_dias, expand=True),
+                            ],
+                            spacing=10,
+                        ),
+                        ft.Row(
+                            [
+                                _campo_modal("Cuotas pagadas", inp_cuotas, expand=True),
+                                _campo_modal("Total cuotas (12)", inp_total, expand=True),
+                            ],
+                            spacing=10,
+                        ),
+                        ft.Row(
+                            [
+                                _campo_modal("Monto mensual", inp_monto, expand=True),
+                                _campo_modal("Moneda (S/ o $)", inp_moneda, expand=True),
+                            ],
+                            spacing=10,
+                        ),
+                        _campo_modal("Datos / Instrucciones de pago", inp_datos_pago),
+                    ],
+                    spacing=10,
+                    tight=True,
+                    scroll=ft.ScrollMode.AUTO,
+                ),
+            ),
+            actions_alignment=ft.MainAxisAlignment.END,
+            actions=[
+                outline_btn(
+                    "Vista Previa del Aviso",
+                    icon=ft.icons.VISIBILITY,
+                    on_click=_vista_previa_aviso,
+                    height=40,
+                ),
+                ft.TextButton("Cerrar", on_click=lambda ev: self.page.close(dlg_proveedor)),
+                primary_btn(
+                    "Guardar Cambios",
+                    icon=ft.icons.CHECK,
+                    on_click=_guardar_cambios_suscripcion,
+                    height=40,
+                ),
+            ],
+        )
+        self.page.open(dlg_proveedor)
         
     def iniciar(self):
         self.cargar_datos_negocio()

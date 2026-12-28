@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import time
+from datetime import date, datetime, timedelta, timezone
 import mysql.connector
 import mysql.connector.pooling
 from contextlib import contextmanager
@@ -171,7 +172,7 @@ else:
 
 _pool_init_lock = threading.Lock()
 try:
-    pool_size = int(os.getenv("DB_POOL_SIZE", 10))
+    pool_size = int(os.getenv("DB_POOL_SIZE", 20))
     db_pool = mysql.connector.pooling.MySQLConnectionPool(
         pool_name="licor_store_pool",
         pool_size=pool_size,
@@ -208,20 +209,57 @@ def _es_error_desconexion_mysql(exc: Exception) -> bool:
     )
 
 
-def _asegurar_conexion_viva(conn):
-    """Verifica la conexión MySQL y fuerza reconexión ante desconexiones (ej. WinError 10054)."""
+def _configurar_zona_horaria(conn):
+    """Fija la zona horaria de sesión a Perú (UTC-5) para CURRENT_TIMESTAMP y NOW()."""
+    cur_tz = conn.cursor()
     try:
-        if hasattr(conn, "is_connected") and not conn.is_connected():
-            cnx_int = getattr(conn, "_cnx", conn)
-            if hasattr(cnx_int, "reconnect"):
-                cnx_int.reconnect(attempts=3, delay=1)
-        conn.ping(reconnect=True, attempts=3, delay=1)
-        return
-    except Exception:
-        cnx_int = getattr(conn, "_cnx", conn)
-        if hasattr(cnx_int, "reconnect"):
-            cnx_int.reconnect(attempts=3, delay=1)
-        conn.ping(reconnect=True, attempts=2, delay=1)
+        cur_tz.execute("SET time_zone = '-05:00'")
+    finally:
+        cur_tz.close()
+
+
+def _asegurar_conexion_viva(conn):
+    """Fuerza reconexión MySQL únicamente tras un error de conexión perdida (ej. WinError 10054)."""
+    cnx_int = getattr(conn, "_cnx", conn)
+    if hasattr(cnx_int, "reconnect"):
+        cnx_int.reconnect(attempts=2, delay=0)
+    elif hasattr(conn, "reconnect"):
+        conn.reconnect(attempts=2, delay=0)
+
+
+class _CursorConReconexion:
+    """Envuelve un cursor MySQL para reconectar solo si una consulta falla por conexión perdida."""
+    __slots__ = ("_conn", "_cursor", "_permitir_reintento")
+
+    def __init__(self, conn, cursor, permitir_reintento: bool = True):
+        self._conn = conn
+        self._cursor = cursor
+        self._permitir_reintento = permitir_reintento
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._cursor.execute(*args, **kwargs)
+        except Exception as ex:
+            if self._permitir_reintento and _es_error_desconexion_mysql(ex):
+                try:
+                    self._cursor.close()
+                except Exception:
+                    pass
+                _asegurar_conexion_viva(self._conn)
+                _configurar_zona_horaria(self._conn)
+                self._cursor = self._conn.cursor(buffered=True)
+                return self._cursor.execute(*args, **kwargs)
+            raise
+
+    def close(self):
+        if self._cursor is not None:
+            self._cursor.close()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
 
 
 def _cerrar_conexion_seguro(conn):
@@ -245,7 +283,7 @@ def conectar_db():
         with _pool_init_lock:
             if db_pool is None:
                 try:
-                    _ps = int(os.getenv("DB_POOL_SIZE", 10))
+                    _ps = int(os.getenv("DB_POOL_SIZE", 20))
                     db_pool = mysql.connector.pooling.MySQLConnectionPool(
                         pool_name="licor_store_pool",
                         pool_size=_ps,
@@ -257,22 +295,29 @@ def conectar_db():
                     raise RuntimeError("No se pudo inicializar el pool de conexiones a MySQL.") from ex_init
 
     ultimo_error = None
-    for intento in range(3):
+    for _ in range(3):
         conn = None
         try:
             conn = db_pool.get_connection()
-            _asegurar_conexion_viva(conn)
+            _configurar_zona_horaria(conn)
             return conn
         except Exception as ex_conn:
-            ultimo_error = ex_conn
-            _cerrar_conexion_seguro(conn)
-            if intento < 2:
-                time.sleep(0.3)
+            if conn is not None and _es_error_desconexion_mysql(ex_conn):
+                try:
+                    _asegurar_conexion_viva(conn)
+                    _configurar_zona_horaria(conn)
+                    return conn
+                except Exception as ex_rec:
+                    ultimo_error = ex_rec
+                    _cerrar_conexion_seguro(conn)
+            else:
+                ultimo_error = ex_conn
+                _cerrar_conexion_seguro(conn)
 
     if ultimo_error is not None and _es_error_desconexion_mysql(ultimo_error):
         try:
             conn_directa = mysql.connector.connect(**DB_CONFIG)
-            _asegurar_conexion_viva(conn_directa)
+            _configurar_zona_horaria(conn_directa)
             return conn_directa
         except Exception as ex_dir:
             ultimo_error = ex_dir
@@ -288,13 +333,15 @@ def obtener_cursor(commit=False):
     cursor = None
     try:
         try:
-            cursor = conn.cursor(buffered=True)
+            cursor_raw = conn.cursor(buffered=True)
         except Exception as ex_cur:
             if _es_error_desconexion_mysql(ex_cur):
                 _asegurar_conexion_viva(conn)
-                cursor = conn.cursor(buffered=True)
+                _configurar_zona_horaria(conn)
+                cursor_raw = conn.cursor(buffered=True)
             else:
                 raise
+        cursor = _CursorConReconexion(conn, cursor_raw, permitir_reintento=not commit)
         yield cursor
         if commit:
             conn.commit()
@@ -435,8 +482,8 @@ def inicializar_tablas():
                     codigo_barras VARCHAR(100) DEFAULT '',
                     codigo_producto VARCHAR(100) DEFAULT '',
                     orden INT NOT NULL DEFAULT 0,
-                    costo_uni_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
-                    costo_uni_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
+                    costo_uni_pen DECIMAL(12,4) NULL DEFAULT 0.0000,
+                    costo_uni_usd DECIMAL(12,4) NULL DEFAULT 0.0000,
                     costo_caja_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     costo_caja_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     precio_uni_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -466,6 +513,7 @@ def inicializar_tablas():
                 except Exception:
                     pass
             asegurar_columnas_calculadora_productos(cursor)
+            asegurar_precision_costos_unitarios_productos(cursor)
 
             try:
                 cursor.execute("SELECT COUNT(*) FROM productos WHERE orden = 0")
@@ -576,7 +624,9 @@ def inicializar_tablas():
                     monto_pagado_usd DECIMAL(12,2) NOT NULL DEFAULT 0.00,
                     moneda VARCHAR(10) DEFAULT 'USD',
                     almacen_destino VARCHAR(120) DEFAULT 'Almacén Principal',
-                    INDEX idx_comp_fecha (fecha_compra)
+                    INDEX idx_comp_fecha (fecha_compra),
+                    INDEX idx_comp_estado_fecha (estado_pago, fecha_compra),
+                    INDEX idx_comp_proveedor (id_proveedor)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             cursor.execute("""
@@ -596,6 +646,28 @@ def inicializar_tablas():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             asegurar_esquema_compras_credito(cursor)
+            for idx_name, idx_cols in (
+                ("idx_comp_estado_fecha", "(estado_pago, fecha_compra)"),
+                ("idx_comp_proveedor", "(id_proveedor)"),
+            ):
+                try:
+                    cursor.execute(
+                        """SELECT 1
+                           FROM information_schema.STATISTICS
+                           WHERE TABLE_SCHEMA = DATABASE()
+                             AND TABLE_NAME = 'compras'
+                             AND INDEX_NAME = %s
+                           LIMIT 1""",
+                        (idx_name,),
+                    )
+                    if not cursor.fetchone():
+                        cursor.execute(f"ALTER TABLE compras ADD INDEX {idx_name} {idx_cols}")
+                except Exception as ex_idx_comp:
+                    logger.warning(
+                        "[AVISO] No se pudo verificar/crear %s en compras: %s",
+                        idx_name,
+                        ex_idx_comp,
+                    )
 
             # 9. TABLA: VENTAS (Cabecera de Transacciones y Finanzas)
             cursor.execute("""
@@ -631,7 +703,8 @@ def inicializar_tablas():
                     INDEX idx_ventas_fecha (fecha_emision),
                     INDEX idx_ventas_ticket (codigo_ticket),
                     INDEX idx_ventas_estado (estado),
-                    INDEX idx_ventas_credito_estado (condicion_pago, estado, fecha_emision)
+                    INDEX idx_ventas_credito_estado (condicion_pago, estado, fecha_emision),
+                    INDEX idx_ventas_cliente (id_cliente)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
             for sql_fk_drop in (
@@ -691,25 +764,29 @@ def inicializar_tablas():
                     ex_idx_ticket
                 )
 
-            # Índice compuesto idempotente sobre ventas(condicion_pago, estado, fecha_emision)
-            try:
-                cursor.execute(
-                    """SELECT 1
-                       FROM information_schema.STATISTICS
-                       WHERE TABLE_SCHEMA = DATABASE()
-                         AND TABLE_NAME = 'ventas'
-                         AND INDEX_NAME = 'idx_ventas_credito_estado'
-                       LIMIT 1"""
-                )
-                if not cursor.fetchone():
+            # Índices idempotentes sobre ventas(condicion_pago, estado, fecha_emision) y ventas(id_cliente)
+            for idx_name, idx_cols in (
+                ("idx_ventas_credito_estado", "(condicion_pago, estado, fecha_emision)"),
+                ("idx_ventas_cliente", "(id_cliente)"),
+            ):
+                try:
                     cursor.execute(
-                        "ALTER TABLE ventas ADD INDEX idx_ventas_credito_estado (condicion_pago, estado, fecha_emision)"
+                        """SELECT 1
+                           FROM information_schema.STATISTICS
+                           WHERE TABLE_SCHEMA = DATABASE()
+                             AND TABLE_NAME = 'ventas'
+                             AND INDEX_NAME = %s
+                           LIMIT 1""",
+                        (idx_name,),
                     )
-            except Exception as ex_idx_cred:
-                logger.warning(
-                    "[AVISO] No se pudo verificar/crear idx_ventas_credito_estado: %s",
-                    ex_idx_cred
-                )
+                    if not cursor.fetchone():
+                        cursor.execute(f"ALTER TABLE ventas ADD INDEX {idx_name} {idx_cols}")
+                except Exception as ex_idx_v:
+                    logger.warning(
+                        "[AVISO] No se pudo verificar/crear %s en ventas: %s",
+                        idx_name,
+                        ex_idx_v,
+                    )
 
             # 10. TABLA: DETALLES_VENTA (Ítems Vendidos con Llaves Foráneas)
             cursor.execute("""
@@ -719,6 +796,7 @@ def inicializar_tablas():
                     id_producto INT NOT NULL,
                     tipo_empaque VARCHAR(50) DEFAULT 'Unidad',
                     cantidad INT NOT NULL DEFAULT 1,
+                    unidades_contenidas INT NULL DEFAULT 1,
                     precio_unitario DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     subtotal_pen DECIMAL(10,2) NOT NULL DEFAULT 0.00,
                     subtotal_usd DECIMAL(10,2) NOT NULL DEFAULT 0.00,
@@ -738,6 +816,24 @@ def inicializar_tablas():
                     cursor.execute(sql_alter_det)
                 except Exception:
                     pass
+            try:
+                cursor.execute(
+                    """SELECT 1
+                       FROM information_schema.COLUMNS
+                       WHERE TABLE_SCHEMA = DATABASE()
+                         AND TABLE_NAME = 'detalles_venta'
+                         AND COLUMN_NAME = 'unidades_contenidas'
+                       LIMIT 1"""
+                )
+                if not cursor.fetchone():
+                    cursor.execute(
+                        "ALTER TABLE detalles_venta ADD COLUMN unidades_contenidas INT NULL DEFAULT 1"
+                    )
+            except Exception as ex_col_det:
+                logger.warning(
+                    "[AVISO] No se pudo verificar/agregar unidades_contenidas en detalles_venta: %s",
+                    ex_col_det,
+                )
 
             # 11. TABLAS: PROFORMAS Y DETALLE_PROFORMAS
             cursor.execute("""
@@ -945,6 +1041,9 @@ def inicializar_tablas():
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             """)
 
+            # 16. TABLA: CONTROL_SUSCRIPCION (Control de Pagos Mensuales / Proveedor)
+            _asegurar_tabla_control_suscripcion(cursor)
+
             print("[INFO] Esquema de Base de Datos verificado e inicializado correctamente.")
     except Exception as ex:
         print(f"[ERROR CRÍTICO] Fallo al inicializar tablas en MySQL: {ex}")
@@ -984,6 +1083,49 @@ def asegurar_columnas_calculadora_productos(cursor=None):
         logger.warning(
             "[AVISO] No se pudieron verificar/crear columnas de calculadora en productos: %s",
             ex_calc_col
+        )
+
+
+def asegurar_precision_costos_unitarios_productos(cursor=None):
+    """
+    Migración segura e idempotente: verifica en `INFORMATION_SCHEMA.COLUMNS` la escala
+    decimal de las columnas de costo unitario existentes en `productos` y las amplía a
+    `DECIMAL(12,4)` cuando `NUMERIC_SCALE < 4` para evitar truncado a 2 decimales.
+    """
+    columnas_objetivo = ("costo", "costo_usd", "costo_uni_pen", "costo_uni_usd")
+
+    def _migrar_en_cursor(cur):
+        cur.execute(
+            """SELECT COLUMN_NAME, NUMERIC_SCALE
+               FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA = DATABASE()
+                 AND TABLE_NAME = 'productos'
+                 AND LOWER(COLUMN_NAME) IN ('costo', 'costo_usd', 'costo_uni_pen', 'costo_uni_usd')"""
+        )
+        cols_escala = {
+            str(fila[0]).lower(): fila[1]
+            for fila in cur.fetchall()
+            if fila and fila[0]
+        }
+        for col_nombre in columnas_objetivo:
+            if col_nombre not in cols_escala:
+                continue
+            escala = cols_escala[col_nombre]
+            if escala is not None and int(escala) < 4:
+                cur.execute(
+                    f"ALTER TABLE productos MODIFY COLUMN {col_nombre} DECIMAL(12,4) NULL DEFAULT 0.0000"
+                )
+
+    try:
+        if cursor is not None:
+            _migrar_en_cursor(cursor)
+        else:
+            with obtener_cursor(commit=True) as cur_mig:
+                _migrar_en_cursor(cur_mig)
+    except Exception as ex_prec:
+        logger.warning(
+            "[AVISO] No se pudo verificar/ampliar precisión decimal de costos unitarios en productos: %s",
+            ex_prec
         )
 
 
@@ -1148,7 +1290,10 @@ def _asegurar_columnas_turno_caja(cursor):
 
     try:
         cursor.execute(
-            "UPDATE cierres_caja SET estado = 'CERRADO' WHERE estado IS NULL OR TRIM(estado) = ''"
+            "UPDATE cierres_caja SET estado = 'CERRADO' WHERE estado IS NULL OR TRIM(estado) = '' OR (UPPER(TRIM(estado)) = 'CERRADO' AND BINARY estado <> 'CERRADO')"
+        )
+        cursor.execute(
+            "UPDATE cierres_caja SET estado = 'ABIERTO' WHERE UPPER(TRIM(estado)) = 'ABIERTO' AND BINARY estado <> 'ABIERTO'"
         )
     except Exception:
         pass
@@ -1187,7 +1332,7 @@ def obtener_caja_abierta(cursor=None, for_update: bool = False) -> dict | None:
                id_usuario_apertura,
                COALESCE(estado, 'CERRADO')
         FROM cierres_caja
-        WHERE UPPER(TRIM(estado)) = 'ABIERTO'
+        WHERE estado = 'ABIERTO'
         ORDER BY id_cierre DESC
         LIMIT 1{clausula_lock}
     """
@@ -1235,3 +1380,200 @@ def obtener_caja_abierta(cursor=None, for_update: bool = False) -> dict | None:
                 return None
         logger.warning("Error consultando obtener_caja_abierta: %s", ex_cie)
         return None
+
+
+_TZ_PERU = timezone(timedelta(hours=-5))
+_DATOS_PAGO_DEFAULT = "Coordinar pago con su proveedor de sistema."
+
+
+def _ahora_peru() -> datetime:
+    return datetime.now(_TZ_PERU)
+
+
+def _primer_dia_mes_siguiente(fecha_base: date) -> date:
+    if fecha_base.month == 12:
+        return date(fecha_base.year + 1, 1, 1)
+    return date(fecha_base.year, fecha_base.month + 1, 1)
+
+
+def _parsear_fecha_suscripcion(valor) -> date:
+    if isinstance(valor, datetime):
+        return valor.date()
+    if isinstance(valor, date):
+        return valor
+    if isinstance(valor, str) and valor.strip():
+        return datetime.strptime(valor.strip()[:10], "%Y-%m-%d").date()
+    return _primer_dia_mes_siguiente(_ahora_peru().date())
+
+
+def _asegurar_tabla_control_suscripcion(cursor):
+    """Crea la tabla `control_suscripcion` e inserta el registro inicial id=1 solo si está vacía."""
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS control_suscripcion (
+            id INT PRIMARY KEY DEFAULT 1,
+            activo TINYINT(1) DEFAULT 1,
+            proximo_vencimiento DATE NOT NULL,
+            dias_aviso INT DEFAULT 3,
+            cuotas_pagadas INT DEFAULT 0,
+            total_cuotas INT DEFAULT 12,
+            monto_mensual DECIMAL(10,2) DEFAULT 0.00,
+            moneda VARCHAR(5) DEFAULT 'S/',
+            datos_pago VARCHAR(255) DEFAULT 'Coordinar pago con su proveedor de sistema.',
+            actualizado_en DATETIME NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+    """)
+    cursor.execute("SELECT COUNT(*) FROM control_suscripcion")
+    if int(cursor.fetchone()[0] or 0) == 0:
+        ahora_pe = _ahora_peru()
+        prox_venc = _primer_dia_mes_siguiente(ahora_pe.date())
+        cursor.execute(
+            """INSERT IGNORE INTO control_suscripcion
+               (id, activo, proximo_vencimiento, dias_aviso, cuotas_pagadas, total_cuotas,
+                monto_mensual, moneda, datos_pago, actualizado_en)
+               VALUES (1, 1, %s, 3, 0, 12, 0.00, 'S/', %s, %s)""",
+            (prox_venc, _DATOS_PAGO_DEFAULT, ahora_pe.replace(tzinfo=None)),
+        )
+
+
+def _fila_a_dict_suscripcion(fila) -> dict:
+    return {
+        "id": int(fila[0]),
+        "activo": int(fila[1] or 0),
+        "proximo_vencimiento": _parsear_fecha_suscripcion(fila[2]),
+        "dias_aviso": int(fila[3] if fila[3] is not None else 3),
+        "cuotas_pagadas": int(fila[4] or 0),
+        "total_cuotas": int(fila[5] if fila[5] is not None else 12),
+        "monto_mensual": float(fila[6] or 0.0),
+        "moneda": (str(fila[7] or "S/").strip() or "S/")[:5],
+        "datos_pago": str(fila[8] if fila[8] is not None else _DATOS_PAGO_DEFAULT),
+        "actualizado_en": fila[9],
+    }
+
+
+def obtener_control_suscripcion() -> dict:
+    """Devuelve un dict con la fila id=1 de `control_suscripcion`."""
+    sql = """
+        SELECT id, activo, proximo_vencimiento, dias_aviso, cuotas_pagadas,
+               total_cuotas, monto_mensual, moneda, datos_pago, actualizado_en
+        FROM control_suscripcion
+        WHERE id = 1
+        LIMIT 1
+    """
+    try:
+        with obtener_cursor() as cursor:
+            cursor.execute(sql)
+            fila = cursor.fetchone()
+            if fila:
+                return _fila_a_dict_suscripcion(fila)
+    except Exception as ex:
+        if "1146" not in str(ex) and "doesn't exist" not in str(ex).lower():
+            logger.warning("Error consultando control_suscripcion: %s", ex)
+            raise
+
+    with obtener_cursor(commit=True) as cursor:
+        _asegurar_tabla_control_suscripcion(cursor)
+        cursor.execute(sql)
+        fila = cursor.fetchone()
+        if not fila:
+            ahora_pe = _ahora_peru()
+            prox_venc = _primer_dia_mes_siguiente(ahora_pe.date())
+            cursor.execute(
+                """INSERT IGNORE INTO control_suscripcion
+                   (id, activo, proximo_vencimiento, dias_aviso, cuotas_pagadas, total_cuotas,
+                    monto_mensual, moneda, datos_pago, actualizado_en)
+                   VALUES (1, 1, %s, 3, 0, 12, 0.00, 'S/', %s, %s)""",
+                (prox_venc, _DATOS_PAGO_DEFAULT, ahora_pe.replace(tzinfo=None)),
+            )
+            cursor.execute(sql)
+            fila = cursor.fetchone()
+        return _fila_a_dict_suscripcion(fila)
+
+
+def actualizar_control_suscripcion(datos: dict) -> dict:
+    """Actualiza los campos permitidos de `control_suscripcion` (id=1) y `actualizado_en` en UTC-5."""
+    if not isinstance(datos, dict):
+        raise ValueError("El parámetro 'datos' debe ser un diccionario.")
+
+    campos_set = []
+    valores = []
+
+    if "activo" in datos and datos["activo"] is not None:
+        campos_set.append("activo = %s")
+        valores.append(1 if bool(int(datos["activo"]) if isinstance(datos["activo"], (int, str)) and str(datos["activo"]).strip().isdigit() else datos["activo"]) else 0)
+    if "proximo_vencimiento" in datos and datos["proximo_vencimiento"] is not None:
+        fecha_v = _parsear_fecha_suscripcion(datos["proximo_vencimiento"])
+        campos_set.append("proximo_vencimiento = %s")
+        valores.append(fecha_v)
+    if "dias_aviso" in datos and datos["dias_aviso"] is not None:
+        dias = max(0, int(datos["dias_aviso"]))
+        campos_set.append("dias_aviso = %s")
+        valores.append(dias)
+    if "cuotas_pagadas" in datos and datos["cuotas_pagadas"] is not None:
+        cuotas = max(0, int(datos["cuotas_pagadas"]))
+        campos_set.append("cuotas_pagadas = %s")
+        valores.append(cuotas)
+    if "total_cuotas" in datos and datos["total_cuotas"] is not None:
+        total_c = max(1, int(datos["total_cuotas"]))
+        campos_set.append("total_cuotas = %s")
+        valores.append(total_c)
+    if "monto_mensual" in datos and datos["monto_mensual"] is not None:
+        monto = max(0.0, round(float(datos["monto_mensual"]), 2))
+        campos_set.append("monto_mensual = %s")
+        valores.append(monto)
+    if "moneda" in datos and datos["moneda"] is not None:
+        moneda = (str(datos["moneda"]).strip() or "S/")[:5]
+        campos_set.append("moneda = %s")
+        valores.append(moneda)
+    if "datos_pago" in datos and datos["datos_pago"] is not None:
+        datos_p = str(datos["datos_pago"]).strip()[:255] or _DATOS_PAGO_DEFAULT
+        campos_set.append("datos_pago = %s")
+        valores.append(datos_p)
+
+    ahora_pe_naive = _ahora_peru().replace(tzinfo=None)
+    campos_set.append("actualizado_en = %s")
+    valores.append(ahora_pe_naive)
+    valores.append(1)
+
+    with obtener_cursor(commit=True) as cursor:
+        _asegurar_tabla_control_suscripcion(cursor)
+        cursor.execute(
+            f"UPDATE control_suscripcion SET {', '.join(campos_set)} WHERE id = %s",
+            tuple(valores),
+        )
+    return obtener_control_suscripcion()
+
+
+def registrar_pago_cuota_suscripcion() -> dict:
+    """
+    Incrementa `cuotas_pagadas` en 1, avanza `proximo_vencimiento` al día 1 del mes siguiente,
+    y si `cuotas_pagadas >= total_cuotas` establece `activo = 0` automáticamente.
+    """
+    ahora_pe_naive = _ahora_peru().replace(tzinfo=None)
+    with obtener_cursor(commit=True) as cursor:
+        _asegurar_tabla_control_suscripcion(cursor)
+        cursor.execute(
+            """SELECT activo, proximo_vencimiento, cuotas_pagadas, total_cuotas
+               FROM control_suscripcion
+               WHERE id = 1
+               FOR UPDATE"""
+        )
+        fila = cursor.fetchone()
+        activo_actual = int(fila[0] or 0)
+        venc_actual = _parsear_fecha_suscripcion(fila[1])
+        cuotas_actuales = int(fila[2] or 0)
+        total_cuotas = max(1, int(fila[3] if fila[3] is not None else 12))
+
+        nuevas_cuotas = cuotas_actuales + 1
+        nuevo_venc = _primer_dia_mes_siguiente(venc_actual)
+        nuevo_activo = 0 if nuevas_cuotas >= total_cuotas else activo_actual
+
+        cursor.execute(
+            """UPDATE control_suscripcion
+               SET cuotas_pagadas = %s,
+                   proximo_vencimiento = %s,
+                   activo = %s,
+                   actualizado_en = %s
+               WHERE id = 1""",
+            (nuevas_cuotas, nuevo_venc, nuevo_activo, ahora_pe_naive),
+        )
+    return obtener_control_suscripcion()

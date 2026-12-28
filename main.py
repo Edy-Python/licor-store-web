@@ -5,6 +5,7 @@ import os
 import secrets
 import threading
 import time
+from datetime import date, datetime, timedelta, timezone
 import flet as ft
 
 try:
@@ -28,6 +29,7 @@ from database import (
     inicializar_tablas,
     obtener_cursor,
     obtener_caja_abierta,
+    obtener_control_suscripcion,
     MODO_LOCAL,
     hash_password,
     verify_password,
@@ -73,13 +75,253 @@ def verificar_token_sesion(token: str) -> int | None:
     return int(id_str)
 
 
+TZ_PERU = timezone(timedelta(hours=-5))
+
+
+def _ahora_pe() -> datetime:
+    return datetime.now(TZ_PERU)
+
+
 def _limpiar_storage_sesion(page: ft.Page):
-    """Elimina session_token y cualquier clave plana heredada del almacenamiento del navegador."""
-    for clave in ("session_token", "rol_usuario", "nombre_usuario", "id_usuario"):
+    """Elimina session_token, fecha_login_pe y cualquier clave plana heredada del almacenamiento del navegador."""
+    for clave in ("session_token", "fecha_login_pe", "rol_usuario", "nombre_usuario", "id_usuario"):
         try:
             page.client_storage.remove(clave)
         except Exception:
             pass
+
+
+def mostrar_aviso_suscripcion(page: ft.Page, forzar_preview: bool = False):
+    """Muestra el modal elegante de recordatorio de pago mensual según control_suscripcion."""
+    if not forzar_preview:
+        try:
+            if page.session.get("aviso_suscripcion_mostrado"):
+                return
+        except Exception:
+            pass
+
+    try:
+        ctrl = obtener_control_suscripcion()
+    except Exception as ex_sub:
+        logger.warning("No se pudo consultar control_suscripcion: %s", ex_sub)
+        return
+
+    if not ctrl:
+        return
+
+    activo = int(ctrl.get("activo") or 0)
+    cuotas_pagadas = int(ctrl.get("cuotas_pagadas") or 0)
+    total_cuotas = max(1, int(ctrl.get("total_cuotas") or 12))
+    dias_aviso = int(ctrl.get("dias_aviso") if ctrl.get("dias_aviso") is not None else 3)
+    monto_mensual = float(ctrl.get("monto_mensual") or 0.0)
+    moneda = (str(ctrl.get("moneda") or "S/").strip() or "S/")[:5]
+    datos_pago = str(ctrl.get("datos_pago") or "Coordinar pago con su proveedor de sistema.").strip()
+
+    prox_raw = ctrl.get("proximo_vencimiento")
+    if isinstance(prox_raw, datetime):
+        prox_venc = prox_raw.date()
+    elif isinstance(prox_raw, date):
+        prox_venc = prox_raw
+    else:
+        try:
+            prox_venc = datetime.strptime(str(prox_raw)[:10], "%Y-%m-%d").date()
+        except Exception:
+            return
+
+    hoy_pe = _ahora_pe().date()
+    dias_restantes = (prox_venc - hoy_pe).days
+
+    if not forzar_preview:
+        if activo != 1 or cuotas_pagadas >= total_cuotas or dias_restantes > dias_aviso:
+            return
+        try:
+            page.session.set("aviso_suscripcion_mostrado", True)
+        except Exception:
+            pass
+
+    venc_str = prox_venc.strftime("%d/%m/%Y")
+    if dias_restantes > 0:
+        pill_bg, pill_fg, pill_border = "#EFF6FF", "#1D4ED8", "#BFDBFE"
+        pill_txt = "Vence en 1 día" if dias_restantes == 1 else f"Vence en {dias_restantes} días"
+        ico_bg, ico_color = "#EFF6FF", "#2563EB"
+    else:
+        pill_bg, pill_fg, pill_border = "#FFFBEB", "#B45309", "#FCD34D"
+        pill_txt = f"Vencimiento: {venc_str}" if dias_restantes == 0 else "Pago mensual pendiente"
+        ico_bg, ico_color = "#FFFBEB", "#B45309"
+
+    progreso = min(max(cuotas_pagadas / total_cuotas, 0.0), 1.0)
+    porcentaje = int(round(progreso * 100))
+    if cuotas_pagadas < total_cuotas:
+        cuota_txt = f"Cuota {cuotas_pagadas + 1} de {total_cuotas}"
+    else:
+        cuota_txt = f"Plan completado ({cuotas_pagadas} de {total_cuotas})"
+
+    def _fila_dato(etiqueta: str, valor: str, bold_valor: bool = True) -> ft.Row:
+        return ft.Row(
+            [
+                ft.Text(etiqueta, size=12, color=theme.TEXT_SECONDARY),
+                ft.Text(
+                    valor,
+                    size=13,
+                    weight=ft.FontWeight.W_700 if bold_valor else ft.FontWeight.W_500,
+                    color=theme.TEXT_PRIMARY,
+                ),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+    filas_resumen = [
+        _fila_dato("Fecha de vencimiento", venc_str),
+        _fila_dato("Cuota correspondiente", cuota_txt),
+    ]
+    if monto_mensual > 0:
+        filas_resumen.append(_fila_dato("Monto mensual", f"{moneda} {monto_mensual:.2f}"))
+
+    filas_resumen.extend([
+        ft.Divider(height=8, color="#E2E8F0"),
+        ft.Row(
+            [
+                ft.Text(
+                    f"{cuotas_pagadas}/{total_cuotas} meses completados",
+                    size=12,
+                    weight=ft.FontWeight.W_600,
+                    color=theme.TEXT_SECONDARY,
+                ),
+                ft.Text(
+                    f"{porcentaje}%",
+                    size=12,
+                    weight=ft.FontWeight.W_700,
+                    color="#2563EB",
+                ),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+        ),
+        ft.Container(
+            height=8,
+            border_radius=6,
+            clip_behavior=ft.ClipBehavior.HARD_EDGE,
+            content=ft.ProgressBar(
+                value=progreso,
+                color="#2563EB",
+                bgcolor="#E2E8F0",
+            ),
+        ),
+    ])
+
+    dlg_aviso = ft.AlertDialog(
+        modal=True,
+        bgcolor="#FFFFFF",
+        shape=ft.RoundedRectangleBorder(radius=16),
+        content_padding=ft.padding.only(left=24, right=24, top=22, bottom=14),
+        actions_padding=ft.padding.only(left=24, right=24, bottom=20, top=4),
+        content=ft.Container(
+            width=460,
+            content=ft.Column(
+                [
+                    ft.Row(
+                        [
+                            ft.Container(
+                                width=40,
+                                height=40,
+                                border_radius=12,
+                                bgcolor=ico_bg,
+                                alignment=ft.alignment.center,
+                                content=ft.Icon(ft.icons.EVENT_AVAILABLE, size=22, color=ico_color),
+                            ),
+                            ft.Column(
+                                [
+                                    ft.Text(
+                                        "Recordatorio de Suscripción Mensual",
+                                        size=16,
+                                        weight=ft.FontWeight.W_700,
+                                        color=theme.TEXT_PRIMARY,
+                                    ),
+                                    theme.status_pill(
+                                        pill_txt,
+                                        bg=pill_bg,
+                                        fg=pill_fg,
+                                        border_color=pill_border,
+                                    ),
+                                ],
+                                spacing=5,
+                                tight=True,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=12,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Container(
+                        bgcolor="#F8FAFC",
+                        border=ft.border.all(1, "#E2E8F0"),
+                        border_radius=12,
+                        padding=14,
+                        content=ft.Column(filas_resumen, spacing=8, tight=True),
+                    ),
+                    ft.Container(
+                        bgcolor="#FFFFFF",
+                        border=ft.border.all(1, "#E2E8F0"),
+                        border_radius=10,
+                        padding=12,
+                        content=ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.Icon(
+                                            ft.icons.ACCOUNT_BALANCE_WALLET_ROUNDED,
+                                            size=15,
+                                            color=theme.TEXT_MUTED,
+                                        ),
+                                        ft.Text(
+                                            "Instrucciones de Pago",
+                                            size=12,
+                                            weight=ft.FontWeight.W_600,
+                                            color=theme.TEXT_SECONDARY,
+                                        ),
+                                    ],
+                                    spacing=6,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                ft.Text(
+                                    datos_pago,
+                                    size=13,
+                                    color=theme.TEXT_PRIMARY,
+                                    selectable=True,
+                                ),
+                            ],
+                            spacing=6,
+                            tight=True,
+                        ),
+                    ),
+                    ft.Text(
+                        "Una vez confirmado el abono con tu proveedor, este aviso dejará de mostrarse hasta el próximo mes.",
+                        size=12,
+                        color=theme.TEXT_MUTED,
+                    ),
+                ],
+                spacing=14,
+                tight=True,
+            ),
+        ),
+        actions_alignment=ft.MainAxisAlignment.END,
+        actions=[
+            ft.ElevatedButton(
+                "Entendido, continuar",
+                icon=ft.icons.CHECK,
+                height=42,
+                style=ft.ButtonStyle(
+                    bgcolor="#2563EB",
+                    color=ft.colors.WHITE,
+                    elevation=0,
+                    padding=ft.padding.symmetric(horizontal=18, vertical=10),
+                    shape=ft.RoundedRectangleBorder(radius=8),
+                ),
+                on_click=lambda e: page.close(dlg_aviso),
+            )
+        ],
+    )
+    page.open(dlg_aviso)
 
 
 def main(page: ft.Page):
@@ -144,12 +386,13 @@ def main(page: ft.Page):
     )
     
     def solicitar_password(accion):
-        # TODO: TEMPORAL - Seguridad desactivada a petición del cliente
-        # accion_guardada["fn"] = accion
-        # input_pass_seguridad.value = ""
-        # page.open(dialogo_seguridad)
-        if accion:
-            accion()
+        if os.getenv("MODO_LOCAL") == "1":
+            if accion:
+                accion()
+            return
+        accion_guardada["fn"] = accion
+        input_pass_seguridad.value = ""
+        page.open(dialogo_seguridad)
 
     # -------------------------------------------------------------
     # 2. INSTANCIAS DE LAS VISTAS MODULARES
@@ -322,7 +565,12 @@ def main(page: ft.Page):
         fn_cargar_inventario=lambda: vista_inventario.cargar_datos_inventario(recargar_bd=True),
         fn_cargar_proforma_pos=lambda id_pf: cargar_proforma_en_pos(id_pf)
     )
-    vista_config = ConfigView(page, fn_actualizar_nombre_negocio=actualizar_nombre_negocio_ui)
+    page.fn_mostrar_aviso_suscripcion = mostrar_aviso_suscripcion
+    vista_config = ConfigView(
+        page,
+        fn_actualizar_nombre_negocio=actualizar_nombre_negocio_ui,
+        fn_preview_aviso=lambda: mostrar_aviso_suscripcion(page, forzar_preview=True),
+    )
 
     # Mapa de enrutamiento de vistas
     vistas = {
@@ -573,17 +821,36 @@ def main(page: ft.Page):
     # -------------------------------------------------------------
     # 6. GESTIÓN DE SESIÓN Y LOGIN
     # -------------------------------------------------------------
-    def cerrar_sesion(e):
+    def cerrar_sesion(e=None, mensaje_snackbar: str | None = None):
         _limpiar_storage_sesion(page)
+        for _k_ses in ("fecha_login_pe", "aviso_suscripcion_mostrado"):
+            try:
+                page.session.remove(_k_ses)
+            except Exception:
+                pass
+        try:
+            for ctrl_ov in list(page.overlay):
+                if isinstance(ctrl_ov, ft.AlertDialog) and getattr(ctrl_ov, "open", False):
+                    page.close(ctrl_ov)
+        except Exception:
+            pass
 
-        page.rol_usuario = None 
+        page.rol_usuario = None
         page.nombre_usuario = None
         page.id_usuario = None
         input_usuario.value = ""
         input_password.value = ""
-        vista_dashboard.visible = False 
+        vista_dashboard.visible = False
         vista_login.visible = True
         page.update()
+        if mensaje_snackbar:
+            page.open(
+                ft.SnackBar(
+                    ft.Text(mensaje_snackbar, color=ft.colors.WHITE),
+                    bgcolor=theme.DARK,
+                    duration=6000,
+                )
+            )
 
     estilo_input_login = {
         "border_color": "#CBD5E1",
@@ -649,12 +916,20 @@ def main(page: ft.Page):
             except Exception as ex_mig:
                 logger.warning("No se pudo migrar hash legado para usuario id=%s: %s", datos_usuario[0], ex_mig)
 
+        ahora_pe = _ahora_pe()
+        fecha_login_pe = ahora_pe.strftime("%Y-%m-%d")
         page.id_usuario = int(datos_usuario[0])
         page.nombre_usuario = (datos_usuario[1] or "").strip()
         page.rol_usuario = (datos_usuario[2] or "").strip().lower()
         _limpiar_storage_sesion(page)
         page.client_storage.set("session_token", crear_token_sesion(page.id_usuario))
-        
+        page.client_storage.set("fecha_login_pe", fecha_login_pe)
+        try:
+            page.session.set("fecha_login_pe", fecha_login_pe)
+            page.session.set("aviso_suscripcion_mostrado", False)
+        except Exception:
+            pass
+
         btn_login.disabled = False
         btn_login.text = "Iniciar Sesión"
         vista_login.visible = False
@@ -663,6 +938,7 @@ def main(page: ft.Page):
         vista_cajas.actualizar_estado_turno_ui(actualizar_pagina=False)
         vista_pos.verificar_estado_caja(actualizar_pagina=False)
         actualizar_topbar(estado_nav["vista_actual"], consultar_caja=False, actualizar_pagina=True)
+        mostrar_aviso_suscripcion(page, forzar_preview=False)
 
     btn_login = ft.ElevatedButton(
         "Iniciar Sesión",
@@ -707,12 +983,21 @@ def main(page: ft.Page):
     # 7. VERIFICACIÓN DE SESIÓN PERSISTENTE (HMAC + BD REAL) Y MONTAJE FINAL
     # -------------------------------------------------------------
     token_guardado = None
+    fecha_login_storage = None
     try:
         token_guardado = page.client_storage.get("session_token")
+        fecha_login_storage = page.client_storage.get("fecha_login_pe")
     except Exception:
         token_guardado = None
+        fecha_login_storage = None
 
+    hoy_pe_str = _ahora_pe().strftime("%Y-%m-%d")
     id_sesion = verificar_token_sesion(token_guardado) if token_guardado else None
+    sesion_expirada_jornada = False
+    if id_sesion is not None and fecha_login_storage != hoy_pe_str:
+        sesion_expirada_jornada = True
+        id_sesion = None
+
     fila_usuario_bd = None
     if id_sesion is not None:
         try:
@@ -727,6 +1012,10 @@ def main(page: ft.Page):
         page.id_usuario = int(fila_usuario_bd[0])
         page.nombre_usuario = (fila_usuario_bd[1] or "").strip()
         page.rol_usuario = (fila_usuario_bd[2] or "").strip().lower()
+        try:
+            page.session.set("fecha_login_pe", hoy_pe_str)
+        except Exception:
+            pass
         for _k_ant in ("rol_usuario", "nombre_usuario", "id_usuario"):
             try:
                 page.client_storage.remove(_k_ant)
@@ -748,6 +1037,66 @@ def main(page: ft.Page):
 
     # Montaje de las interfaces raíz
     page.add(vista_login, vista_dashboard)
+
+    if sesion_expirada_jornada:
+        page.open(
+            ft.SnackBar(
+                ft.Text(
+                    "La jornada diaria finalizó (00:00). Por favor, inicia sesión nuevamente.",
+                    color=ft.colors.WHITE,
+                ),
+                bgcolor=theme.DARK,
+                duration=6000,
+            )
+        )
+
+    # Vigilante liviano cada 60s para cierre automático al cambio de día 00:00 UTC-5
+    ev_fin_pagina = threading.Event()
+    _prev_on_disconnect = page.on_disconnect
+
+    def _al_desconectar_pagina(ev):
+        ev_fin_pagina.set()
+        if callable(_prev_on_disconnect):
+            try:
+                _prev_on_disconnect(ev)
+            except Exception:
+                pass
+
+    page.on_disconnect = _al_desconectar_pagina
+
+    def _vigilar_jornada_diaria():
+        errores_seguidos = 0
+        while not ev_fin_pagina.wait(60):
+            try:
+                if getattr(page, "id_usuario", None) is None or not vista_dashboard.visible:
+                    errores_seguidos = 0
+                    continue
+                ahora_pe = _ahora_pe()
+                hoy_pe = ahora_pe.strftime("%Y-%m-%d")
+                fecha_sesion = None
+                try:
+                    fecha_sesion = page.session.get("fecha_login_pe")
+                except Exception:
+                    fecha_sesion = None
+                if fecha_sesion and hoy_pe != fecha_sesion:
+                    cerrar_sesion(
+                        None,
+                        mensaje_snackbar="La jornada diaria finalizó (00:00). Por favor, inicia sesión nuevamente.",
+                    )
+                else:
+                    lbl_pill_hora.value = ahora_pe.strftime("%d/%m/%Y %H:%M")
+                    page.update()
+                errores_seguidos = 0
+            except Exception:
+                errores_seguidos += 1
+                if errores_seguidos >= 3:
+                    break
+
+    threading.Thread(
+        target=_vigilar_jornada_diaria,
+        name="JornadaDiariaMonitor",
+        daemon=True,
+    ).start()
 
 
 _ARCHIVOS_ASSETS_PROTEGIDOS = {"logolk.png"}

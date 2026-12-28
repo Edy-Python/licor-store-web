@@ -2974,15 +2974,15 @@ class ComprasView(ft.Container):
                     c_uni_orig = float(it["costo_unitario"] or 0.0)
                     c_caja_orig = float(it["precio_compra_caja"] or 0.0)
                     if mon_it == "USD":
-                        c_uni_usd = round(c_uni_orig, 2)
-                        c_uni_pen = round(c_uni_orig * tc_compra, 2)
-                        c_caja_usd = round(c_caja_orig, 2)
-                        c_caja_pen = round(c_caja_orig * tc_compra, 2)
+                        c_uni_usd = round(c_uni_orig, 4)
+                        c_uni_pen = round(c_uni_orig * tc_compra, 4)
+                        c_caja_usd = round(c_caja_orig, 4)
+                        c_caja_pen = round(c_caja_orig * tc_compra, 4)
                     else:
-                        c_uni_pen = round(c_uni_orig, 2)
-                        c_uni_usd = round(c_uni_orig / tc_compra, 2) if tc_compra > 0 else 0.00
-                        c_caja_pen = round(c_caja_orig, 2)
-                        c_caja_usd = round(c_caja_orig / tc_compra, 2) if tc_compra > 0 else 0.00
+                        c_uni_pen = round(c_uni_orig, 4)
+                        c_uni_usd = round(c_uni_orig / tc_compra, 4) if tc_compra > 0 else 0.0000
+                        c_caja_pen = round(c_caja_orig, 4)
+                        c_caja_usd = round(c_caja_orig / tc_compra, 4) if tc_compra > 0 else 0.0000
 
                     es_item_unidad = (it.get("modalidad") == "Por Unidad" or (int(it["unidades_por_caja"]) == 1 and it.get("empaque") == "Unidad"))
                     if es_item_unidad:
